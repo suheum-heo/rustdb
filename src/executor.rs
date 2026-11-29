@@ -3895,6 +3895,15 @@ impl GroupBuckets {
         Self::Inline(HashMap::new())
     }
 
+    fn entry(&mut self, hash: u64) -> GroupEntry<'_> {
+        match self {
+            Self::Inline(map) => GroupEntry::Inline(map.entry(hash)),
+            #[cfg(test)]
+            Self::Original(map) => GroupEntry::Original(map.entry(hash)),
+        }
+    }
+
+    #[cfg(test)]
     fn get(&self, hash: &u64) -> Option<&[usize]> {
         match self {
             Self::Inline(map) => map.get(hash).map(GroupSlots::as_slice),
@@ -3903,6 +3912,7 @@ impl GroupBuckets {
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, hash: u64, slot: usize) {
         match self {
             Self::Inline(map) => match map.entry(hash) {
@@ -3915,6 +3925,55 @@ impl GroupBuckets {
             },
             #[cfg(test)]
             Self::Original(map) => map.entry(hash).or_default().push(slot),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! { static DOUBLE_GROUP_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+struct DoubleGroupLookup(bool);
+#[cfg(test)]
+impl DoubleGroupLookup {
+    fn new() -> Self {
+        Self(DOUBLE_GROUP_LOOKUP.with(|flag| flag.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for DoubleGroupLookup {
+    fn drop(&mut self) {
+        DOUBLE_GROUP_LOOKUP.with(|flag| flag.set(self.0));
+    }
+}
+
+enum GroupEntry<'a> {
+    Inline(std::collections::hash_map::Entry<'a, u64, GroupSlots>),
+    #[cfg(test)]
+    Original(std::collections::hash_map::Entry<'a, u64, Vec<usize>>),
+}
+
+impl GroupEntry<'_> {
+    fn slots(&self) -> Option<&[usize]> {
+        use std::collections::hash_map::Entry;
+        match self {
+            Self::Inline(Entry::Occupied(entry)) => Some(entry.get().as_slice()),
+            Self::Inline(Entry::Vacant(_)) => None,
+            #[cfg(test)]
+            Self::Original(Entry::Occupied(entry)) => Some(entry.get()),
+            #[cfg(test)]
+            Self::Original(Entry::Vacant(_)) => None,
+        }
+    }
+
+    fn push(self, slot: usize) {
+        use std::collections::hash_map::Entry;
+        match self {
+            Self::Inline(Entry::Occupied(mut entry)) => entry.get_mut().push(slot),
+            Self::Inline(Entry::Vacant(entry)) => {
+                entry.insert(GroupSlots::One(slot));
+            }
+            #[cfg(test)]
+            Self::Original(entry) => entry.or_default().push(slot),
         }
     }
 }
@@ -3970,6 +4029,65 @@ impl<'a> GroupSink<'a> {
 }
 
 fn absorb_row(
+    row: InputRow<'_>,
+    plan: &AggPlan,
+    groups: &mut Vec<AggGroup>,
+    buckets: &mut GroupBuckets,
+) -> Result<(), DbError> {
+    #[cfg(test)]
+    if DOUBLE_GROUP_LOOKUP.with(std::cell::Cell::get) {
+        return absorb_row_double_lookup(row, plan, groups, buckets);
+    }
+    #[cfg(test)]
+    let timer = crate::storage::Timer::new(|p| &mut p.group_hash);
+    let hash = hash_group(row, &plan.group_ordinals)?;
+    #[cfg(test)]
+    drop(timer);
+    #[cfg(test)]
+    let timer = crate::storage::Timer::new(|p| &mut p.group_lookup);
+    let entry = buckets.entry(hash);
+    let mut matched = None;
+    if let Some(slots) = entry.slots() {
+        for &slot in slots {
+            if group_equals(&groups[slot].key, row, &plan.group_ordinals)? {
+                matched = Some(slot);
+                break;
+            }
+        }
+    }
+    #[cfg(test)]
+    drop(timer);
+    if let Some(slot) = matched {
+        #[cfg(test)]
+        let _timer = crate::storage::Timer::new(|p| &mut p.group_update);
+        let group = &mut groups[slot];
+        return update_acc(&mut group.acc, &mut group.seen, row, &plan.aggs);
+    }
+    #[cfg(test)]
+    let timer = crate::storage::Timer::new(|p| &mut p.group_prepare);
+    let mut key = Vec::with_capacity(plan.group_ordinals.len());
+    for &ordinal in &plan.group_ordinals {
+        key.push(cell(row, ordinal)?.clone());
+    }
+    let mut acc = fresh_acc(&plan.aggs);
+    let mut seen = fresh_seen(&plan.aggs);
+    #[cfg(test)]
+    drop(timer);
+    #[cfg(test)]
+    let timer = crate::storage::Timer::new(|p| &mut p.group_update);
+    update_acc(&mut acc, &mut seen, row, &plan.aggs)?;
+    #[cfg(test)]
+    drop(timer);
+    #[cfg(test)]
+    let _timer = crate::storage::Timer::new(|p| &mut p.group_publish);
+    let slot = groups.len();
+    groups.push(AggGroup { key, acc, seen });
+    entry.push(slot);
+    Ok(())
+}
+
+#[cfg(test)]
+fn absorb_row_double_lookup(
     row: InputRow<'_>,
     plan: &AggPlan,
     groups: &mut Vec<AggGroup>,
@@ -13929,6 +14047,17 @@ mod tests {
             assert!(error.to_string().contains("DISTINCT set is too large"));
         }
         assert!(groups.is_empty());
+        assert!(
+            buckets
+                .get(
+                    &hash_group(
+                        InputRow::Pair(&outer, &[Value::Integer(1), Value::Integer(10)]),
+                        &plan.group_ordinals
+                    )
+                    .unwrap()
+                )
+                .is_none()
+        );
         absorb_row(
             InputRow::Pair(&outer, &[Value::Integer(1), Value::Integer(10)]),
             &plan,
@@ -13949,6 +14078,17 @@ mod tests {
             assert!(error.to_string().contains("DISTINCT set is too large"));
         }
         assert_eq!(groups.len(), 1);
+        assert!(
+            buckets
+                .get(
+                    &hash_group(
+                        InputRow::Pair(&other, &[Value::Integer(2), Value::Integer(20)]),
+                        &plan.group_ordinals
+                    )
+                    .unwrap()
+                )
+                .is_none()
+        );
         assert!(
             groups[0].seen[0]
                 .as_ref()
@@ -27471,6 +27611,138 @@ mod tests {
         println!("milestone65 samples=5 warmup=1");
         for rows in [1_000, 10_000, 100_000] {
             milestone65_profile(rows, 5);
+        }
+    }
+
+    fn milestone66_queries() -> [(&'static str, &'static str); 12] {
+        [
+            (
+                "text-extrema-distinct",
+                "SELECT name, MIN(name), MAX(name), AVG(id), COUNT(DISTINCT bucket), SUM(DISTINCT id) FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "empty-scalar",
+                "SELECT COUNT(*), SUM(id), AVG(id), MIN(name), MAX(name) FROM users WHERE id < 0;",
+            ),
+            (
+                "hidden-having",
+                "SELECT name FROM users GROUP BY name HAVING COUNT(*) > 1 ORDER BY name;",
+            ),
+            (
+                "left-join-all",
+                "SELECT * FROM users LEFT JOIN labels ON users.bucket = labels.bucket ORDER BY users.id;",
+            ),
+            (
+                "text-group",
+                "SELECT name, COUNT(*) FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "text-group-limit",
+                "SELECT name, COUNT(*) FROM users GROUP BY name ORDER BY name LIMIT 10;",
+            ),
+            (
+                "text-group-reordered",
+                "SELECT COUNT(*), name FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "text-group-duplicate",
+                "SELECT name AS first_name, name AS other_name, COUNT(*) FROM users GROUP BY name ORDER BY first_name;",
+            ),
+            (
+                "bucket-group",
+                "SELECT bucket, COUNT(*) FROM users GROUP BY bucket ORDER BY bucket;",
+            ),
+            (
+                "having",
+                "SELECT name, COUNT(*) FROM users GROUP BY name HAVING COUNT(*) > 1 ORDER BY name;",
+            ),
+            (
+                "scalar",
+                "SELECT COUNT(*), SUM(id), AVG(id), MIN(name), MAX(name) FROM users;",
+            ),
+            (
+                "join-all",
+                "SELECT * FROM users JOIN labels ON users.bucket = labels.bucket ORDER BY users.id;",
+            ),
+        ]
+    }
+
+    fn milestone66_profile(rows: i64, samples: usize) {
+        let (_dir, base) = seed_delete_db("m66-base", rows, 0x3100);
+        let mut setup = Database::open(&base).unwrap();
+        setup.execute("CREATE TABLE labels (bucket INT, tag TEXT); INSERT INTO labels VALUES (0, 'a'),(1, 'b'),(2, 'c'),(3, 'd'); CREATE INDEX idx_labels_bucket ON labels(bucket);").unwrap();
+        drop(setup);
+        let bytes = db_file(&base);
+        let _phases = crate::storage::enable_phases();
+        let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
+        let reference = milestone54_model("count", rows).0;
+        let expected_groups = milestone60_read_model("text-group", &reference).1;
+        for (kind, sql) in milestone66_queries() {
+            for sample in 0..samples {
+                let run = |copy: bool| {
+                    let _guard = copy.then(DoubleGroupLookup::new);
+                    crate::storage::set_phases_enabled(false);
+                    let (_dir, path, mut db) =
+                        open_copy(&base, &format!("m66-{kind}-{sample}-{copy}"));
+                    db.execute(sql).unwrap();
+                    crate::storage::reset_phases();
+                    crate::storage::set_phases_enabled(recording);
+                    let started = std::time::Instant::now();
+                    let result = db.execute(sql).unwrap();
+                    let wall = started.elapsed().as_nanos();
+                    let p = crate::storage::take_phases();
+                    if kind == "text-group" {
+                        let StatementResult::Query(query) = &result[0] else {
+                            panic!("expected query");
+                        };
+                        assert_eq!(query.rows, expected_groups);
+                    }
+                    crate::storage::set_phases_enabled(false);
+                    println!(
+                        "milestone66 kind={kind} rows={rows} sample={sample} copy={copy} recording={recording} wall_ns={wall} collect_ns={} materialize_ns={} sort_ns={} project_ns={} hash_ns={} lookup_ns={} prepare_ns={} update_ns={} publish_ns={}",
+                        p.group_collect.as_nanos(),
+                        p.group_materialize.as_nanos(),
+                        p.result_sort.as_nanos(),
+                        p.result_project.as_nanos(),
+                        p.group_hash.as_nanos(),
+                        p.group_lookup.as_nanos(),
+                        p.group_prepare.as_nanos(),
+                        p.group_update.as_nanos(),
+                        p.group_publish.as_nanos()
+                    );
+                    assert_eq!(db_file(&path), bytes);
+                    assert_eq!(wal_len(&path), 0);
+                    assert_checksums(&path);
+                    if !recording {
+                        assert_eq!(p, crate::storage::Profile::default());
+                    }
+                    assert_eq!(p.wal_bytes, 0);
+                    result
+                };
+                let (fast, old) = if sample % 2 == 0 {
+                    (run(false), run(true))
+                } else {
+                    let old = run(true);
+                    (run(false), old)
+                };
+                assert_eq!(fast, old, "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn milestone66_queries_match_double_lookup() {
+        milestone66_profile(24, 1);
+        let _collision = ForceHashCollision::new();
+        milestone66_profile(24, 1);
+    }
+
+    #[test]
+    #[ignore = "release single group lookup comparison"]
+    fn profile_milestone66() {
+        println!("milestone66 samples=5 warmup=1");
+        for rows in [1_000, 10_000, 100_000] {
+            milestone66_profile(rows, 5);
         }
     }
 
