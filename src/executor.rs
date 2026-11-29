@@ -4180,7 +4180,39 @@ fn fresh_acc(aggs: &[AggFn]) -> Vec<AccValue> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! { static DENSE_AGGREGATE_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+struct DenseAggregateSeen(bool);
+#[cfg(test)]
+impl DenseAggregateSeen {
+    fn new() -> Self {
+        Self(DENSE_AGGREGATE_SEEN.with(|flag| flag.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for DenseAggregateSeen {
+    fn drop(&mut self) {
+        DENSE_AGGREGATE_SEEN.with(|flag| flag.set(self.0));
+    }
+}
+fn dense_aggregate_seen_forced() -> bool {
+    #[cfg(test)]
+    {
+        DENSE_AGGREGATE_SEEN.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 fn fresh_seen(aggs: &[AggFn]) -> Vec<Option<DistinctSet>> {
+    // One ordinary aggregate never consults DISTINCT membership. Omit its
+    // absent set; multi-aggregate plans retain the ordinal-aligned layout.
+    if aggs.len() == 1 && !aggs[0].is_distinct() && !dense_aggregate_seen_forced() {
+        return Vec::new();
+    }
     aggs.iter()
         .map(|agg| agg.is_distinct().then(DistinctSet::new))
         .collect()
@@ -4239,7 +4271,10 @@ fn update_acc(
     row: InputRow<'_>,
     aggs: &[AggFn],
 ) -> Result<(), DbError> {
-    if acc.len() != aggs.len() || seen.len() != aggs.len() {
+    if acc.len() != aggs.len()
+        || (seen.len() != aggs.len()
+            && !(seen.is_empty() && aggs.len() == 1 && !aggs[0].is_distinct()))
+    {
         return Err(DbError::Internal(
             "aggregate accumulator has the wrong width".to_string(),
         ));
@@ -4247,7 +4282,12 @@ fn update_acc(
     // One ordinary aggregate has no later slot or DISTINCT admission to fail.
     // Stage its replacement locally, then publish only after validation succeeds.
     if aggs.len() == 1 && !aggs[0].is_distinct() && !vec_staging_forced() {
-        if let Some(staged) = next_acc(&acc[0], seen[0].as_ref(), row, &aggs[0])? {
+        if let Some(staged) = next_acc(
+            &acc[0],
+            seen.first().and_then(Option::as_ref),
+            row,
+            &aggs[0],
+        )? {
             let Staged::Replace(numbers) = staged else {
                 unreachable!("ordinary aggregates only stage replacements");
             };
@@ -4260,7 +4300,12 @@ fn update_acc(
     // written, so a later error drops the prepared row.
     let mut pending = Vec::new();
     for (slot, agg) in aggs.iter().enumerate() {
-        if let Some(next) = next_acc(&acc[slot], seen[slot].as_ref(), row, agg)? {
+        if let Some(next) = next_acc(
+            &acc[slot],
+            seen.get(slot).and_then(Option::as_ref),
+            row,
+            agg,
+        )? {
             pending.push((slot, next));
         }
     }
@@ -27743,6 +27788,220 @@ mod tests {
         println!("milestone66 samples=5 warmup=1");
         for rows in [1_000, 10_000, 100_000] {
             milestone66_profile(rows, 5);
+        }
+    }
+
+    #[test]
+    fn omitted_seen_matches_dense_state_and_rejects_missing_distinct_sets() {
+        let plans = [
+            vec![AggFn::CountStar],
+            vec![AggFn::Sum(0)],
+            vec![AggFn::Avg(0)],
+            vec![AggFn::Min(0)],
+            vec![AggFn::Max(0)],
+            vec![AggFn::CountColumn(0)],
+            vec![AggFn::CountStar, AggFn::Sum(0), AggFn::Avg(0)],
+            vec![AggFn::CountStar, AggFn::Min(0), AggFn::Max(0)],
+        ];
+        let rows = [
+            vec![Value::Null],
+            vec![Value::Integer(i64::MAX)],
+            vec![Value::Integer(1)],
+            vec![Value::Integer(i64::MIN)],
+            vec![Value::Text("héllo世界".into())],
+            vec![Value::Boolean(true)],
+            vec![],
+        ];
+        for aggs in plans {
+            let mut sparse = fresh_seen(&aggs);
+            if aggs.len() == 1 {
+                assert!(sparse.is_empty());
+                assert_eq!(sparse.capacity(), 0);
+            } else {
+                assert_eq!(sparse.len(), aggs.len());
+            }
+            let mut dense = {
+                let _guard = DenseAggregateSeen::new();
+                fresh_seen(&aggs)
+            };
+            assert_eq!(dense.len(), aggs.len());
+            let mut fast = fresh_acc(&aggs);
+            let mut old = fast.clone();
+            for input in &rows {
+                for row in [InputRow::One(input), InputRow::Pair(&[], input)] {
+                    let before = fast.clone();
+                    let actual = update_acc(&mut fast, &mut sparse, row, &aggs);
+                    let expected = update_acc(&mut old, &mut dense, row, &aggs);
+                    assert_eq!(
+                        actual.as_ref().err().map(ToString::to_string),
+                        expected.as_ref().err().map(ToString::to_string)
+                    );
+                    assert_eq!(fast, old);
+                    if actual.is_err() {
+                        assert_eq!(fast, before);
+                    }
+                }
+            }
+        }
+        for aggs in [
+            vec![AggFn::CountDistinct(0)],
+            vec![AggFn::CountStar, AggFn::SumDistinct(0)],
+            vec![AggFn::AvgDistinct(0)],
+        ] {
+            assert_eq!(fresh_seen(&aggs).len(), aggs.len());
+            let mut acc = fresh_acc(&aggs);
+            let before = acc.clone();
+            let error = update_acc(
+                &mut acc,
+                &mut [],
+                InputRow::One(&[Value::Integer(1)]),
+                &aggs,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("wrong width"));
+            assert_eq!(acc, before);
+        }
+        let aggs = [AggFn::CountStar, AggFn::Sum(0)];
+        assert!(
+            update_acc(
+                &mut fresh_acc(&aggs),
+                &mut [None],
+                InputRow::One(&[Value::Integer(1)]),
+                &aggs
+            )
+            .is_err()
+        );
+    }
+
+    fn milestone67_queries() -> [(&'static str, &'static str); 12] {
+        [
+            (
+                "text-extrema-distinct",
+                "SELECT name, MIN(name), MAX(name), AVG(id), COUNT(DISTINCT bucket), SUM(DISTINCT id) FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "empty-scalar",
+                "SELECT COUNT(*), SUM(id), AVG(id), MIN(name), MAX(name) FROM users WHERE id < 0;",
+            ),
+            (
+                "hidden-having",
+                "SELECT name FROM users GROUP BY name HAVING COUNT(*) > 1 ORDER BY name;",
+            ),
+            (
+                "left-join-all",
+                "SELECT * FROM users LEFT JOIN labels ON users.bucket = labels.bucket ORDER BY users.id;",
+            ),
+            (
+                "text-group",
+                "SELECT name, COUNT(*) FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "text-group-limit",
+                "SELECT name, COUNT(*) FROM users GROUP BY name ORDER BY name LIMIT 10;",
+            ),
+            (
+                "text-group-reordered",
+                "SELECT COUNT(*), name FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "text-group-duplicate",
+                "SELECT name AS first_name, name AS other_name, COUNT(*) FROM users GROUP BY name ORDER BY first_name;",
+            ),
+            (
+                "bucket-group",
+                "SELECT bucket, COUNT(*) FROM users GROUP BY bucket ORDER BY bucket;",
+            ),
+            (
+                "having",
+                "SELECT name, COUNT(*) FROM users GROUP BY name HAVING COUNT(*) > 1 ORDER BY name;",
+            ),
+            (
+                "scalar",
+                "SELECT COUNT(*), SUM(id), AVG(id), MIN(name), MAX(name) FROM users;",
+            ),
+            (
+                "join-all",
+                "SELECT * FROM users JOIN labels ON users.bucket = labels.bucket ORDER BY users.id;",
+            ),
+        ]
+    }
+
+    fn milestone67_profile(rows: i64, samples: usize) {
+        let (_dir, base) = seed_delete_db("m67-base", rows, 0x3100);
+        let mut setup = Database::open(&base).unwrap();
+        setup.execute("CREATE TABLE labels (bucket INT, tag TEXT); INSERT INTO labels VALUES (0, 'a'),(1, 'b'),(2, 'c'),(3, 'd'); CREATE INDEX idx_labels_bucket ON labels(bucket);").unwrap();
+        drop(setup);
+        let bytes = db_file(&base);
+        let _phases = crate::storage::enable_phases();
+        let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
+        let reference = milestone54_model("count", rows).0;
+        let expected_groups = milestone60_read_model("text-group", &reference).1;
+        for (kind, sql) in milestone67_queries() {
+            for sample in 0..samples {
+                let run = |copy: bool| {
+                    let _guard = copy.then(DenseAggregateSeen::new);
+                    crate::storage::set_phases_enabled(false);
+                    let (_dir, path, mut db) =
+                        open_copy(&base, &format!("m67-{kind}-{sample}-{copy}"));
+                    db.execute(sql).unwrap();
+                    crate::storage::reset_phases();
+                    crate::storage::set_phases_enabled(recording);
+                    let started = std::time::Instant::now();
+                    let result = db.execute(sql).unwrap();
+                    let wall = started.elapsed().as_nanos();
+                    let p = crate::storage::take_phases();
+                    if kind == "text-group" {
+                        let StatementResult::Query(query) = &result[0] else {
+                            panic!("expected query");
+                        };
+                        assert_eq!(query.rows, expected_groups);
+                    }
+                    crate::storage::set_phases_enabled(false);
+                    println!(
+                        "milestone67 kind={kind} rows={rows} sample={sample} copy={copy} recording={recording} wall_ns={wall} collect_ns={} materialize_ns={} sort_ns={} project_ns={} hash_ns={} lookup_ns={} prepare_ns={} update_ns={} publish_ns={}",
+                        p.group_collect.as_nanos(),
+                        p.group_materialize.as_nanos(),
+                        p.result_sort.as_nanos(),
+                        p.result_project.as_nanos(),
+                        p.group_hash.as_nanos(),
+                        p.group_lookup.as_nanos(),
+                        p.group_prepare.as_nanos(),
+                        p.group_update.as_nanos(),
+                        p.group_publish.as_nanos()
+                    );
+                    assert_eq!(db_file(&path), bytes);
+                    assert_eq!(wal_len(&path), 0);
+                    assert_checksums(&path);
+                    if !recording {
+                        assert_eq!(p, crate::storage::Profile::default());
+                    }
+                    assert_eq!(p.wal_bytes, 0);
+                    result
+                };
+                let (fast, old) = if sample % 2 == 0 {
+                    (run(false), run(true))
+                } else {
+                    let old = run(true);
+                    (run(false), old)
+                };
+                assert_eq!(fast, old, "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn milestone67_queries_match_dense_seen() {
+        milestone67_profile(24, 1);
+        let _collision = ForceHashCollision::new();
+        milestone67_profile(24, 1);
+    }
+
+    #[test]
+    #[ignore = "release omitted aggregate seen comparison"]
+    fn profile_milestone67() {
+        println!("milestone67 samples=5 warmup=1");
+        for rows in [1_000, 10_000, 100_000] {
+            milestone67_profile(rows, 5);
         }
     }
 
