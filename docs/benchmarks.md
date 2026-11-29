@@ -3986,3 +3986,104 @@ RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::pr
 Next: investigate new-group key/accumulator preparation with allocation evidence.
 Do not reserve for an entire input table without measuring the memory cost on
 low-cardinality, filtered and joined workloads.
+
+## Milestone 67 — omit absent DISTINCT state for one ordinary aggregate
+
+Decision: merge the narrowed implementation. M66 was verified merged as PR #62
+at `e65fde0dbc21971ccd21dbce5327150a71e24650`; main was clean and synced.
+Inspection of the remaining new-group preparation cost found one allocation per
+group for a Vec containing only None, even for a single ordinary COUNT.
+
+### Final scope and correctness
+
+For exactly one non-DISTINCT aggregate, fresh_seen returns an empty Vec. Its
+capacity is zero, eliminating the absent-set allocation and its later free.
+Multiple aggregates and all DISTINCT plans retain the existing ordinal-aligned
+layout. update_acc accepts an empty seen slice only for that single ordinary
+aggregate; accumulator width still must match. Optional reads replace indexing,
+and all DISTINCT mutation paths retain validated, full-width state.
+
+Key ownership, group hashing/equality, update staging, NULLs, arithmetic checks,
+encounter order and results are unchanged. No page/WAL format, recovery or
+synchronization changes; no rejected experiment is restored. This proves one
+omitted vector allocation per eligible group, not a measured total-memory/RSS
+reduction. Scalar queries have only one such vector, so little benefit is expected.
+
+New tests compare omitted and dense state across ordinary aggregate types,
+NULL/integer/text/boolean/invalid rows, single and joined row views, overflow
+and late failure. They check exact errors, final state and no mutation on error.
+They assert zero capacity only for eligible plans, retained full-width state for
+multi-aggregate/DISTINCT plans, and rejection of missing DISTINCT or partial
+state. Twelve SQL shapes compare full results with normal and forced collisions;
+the primary text-group query also checks an independent model. Existing atomicity,
+allocation-failure, collision and recovery tests remain in the full suite.
+
+Final validation: formatting, strict all-target Clippy, locked all-target build
+and full locked tests pass: **654 passed, 0 failed, 64 ignored**, including the
+doctest. Three final ignored release benchmarks passed. Each copy verifies
+unchanged database bytes, checksums and empty WAL outside timing.
+
+### Rejected broader scope
+
+The initial candidate omitted state for every all-ordinary plan. Its scalar
+multi-aggregate control regressed 3.8% and 5.3% in the two recording-off runs,
+with 2.2% in the recorded run. Rechecking the aggregate list per row bought
+little for one scalar group. That broader implementation was narrowed before
+commit. Its logs are preserved with a broad label; none of the final table uses
+them. The final implementation was fully retested and rebenchmarked.
+
+### Final measurements
+
+Apple M5, rustc 1.100.0, release-test build. Two recording-off passes and one
+recorded pass each cover 12 workloads at 1k/10k/100k input rows, five alternating
+pairs of fresh copies and one warmup per copy. There are 1,080 final timed queries
+plus 1,080 exploratory broad-scope queries. Builds/tests did not overlap timing.
+The dense-state arm uses a scoped guard in the same binary, retaining the prior
+allocation layout; both arms share the final update validation/access code.
+Thus this comparison isolates state representation rather than a separately
+compiled old executable. `copy=true` means dense state.
+
+100k-row wall medians in milliseconds, omitted / dense state:
+
+| Workload | Pass 1 | Pass 2 |
+| --- | ---: | ---: |
+| text-extrema-distinct | 52.180 / 52.310 | 52.543 / 52.741 |
+| empty-scalar | 0.018 / 0.019 | 0.019 / 0.019 |
+| hidden-having | 13.212 / 14.868 | 13.614 / 15.247 |
+| left-join-all | 6.700 / 6.729 | 6.981 / 6.913 |
+| text-group | 13.470 / 15.219 | 14.238 / 16.097 |
+| text-group-limit | 14.675 / 16.463 | 14.517 / 16.239 |
+| text-group-reordered | 16.650 / 18.121 | 16.797 / 18.113 |
+| text-group-duplicate | 17.896 / 19.335 | 17.682 / 19.286 |
+| bucket-group | 2.969 / 2.983 | 2.885 / 2.895 |
+| having | 13.542 / 15.100 | 13.678 / 15.074 |
+| scalar | 4.186 / 4.188 | 4.319 / 4.235 |
+| join-all | 5.839 / 5.784 | 6.081 / 5.929 |
+
+Text grouping improves 11.5–11.6%, LIMIT grouping 10.6–10.9%, reordered output
+7.3–8.1%, and duplicated output 7.4–8.3%. Bucket grouping changes little.
+Scalar controls are essentially tied in one pass and 2.0% slower in the other;
+join controls also vary, including a 2.6% slower median. No universal speedup or
+zero-overhead claim is made. Five warm samples do not establish cold-cache or
+tail performance; all raw samples and ranges are retained.
+
+Recorded text-group preparation is 3.272 / 4.157 ms; materialization is 3.702 /
+4.475 ms (omitted / dense). The latter interval also includes destruction of
+consumed group state. Collection is 27.466 / 28.423 ms and wall 33.156 / 35.268 ms.
+Update is similar at 2.575 / 2.593 ms. Per-row clocks substantially inflate runtime;
+headline gains use recording-off pairs. Phase medians are not additive wall-time
+accounting. Production has neither the recorder nor the comparison guard.
+
+Repeatable many-group gains, explicit allocation evidence and the narrowly
+validated state representation justify the final change.
+
+```sh
+cargo test --locked --lib omitted_seen_matches_dense_state_and_rejects_missing_distinct_sets
+cargo test --locked --lib milestone67_queries_match_dense_seen
+cargo test --release --locked --lib executor::tests::profile_milestone67 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::profile_milestone67 -- --ignored --nocapture --exact
+```
+
+Next: reassess remaining key/accumulator allocations and query mix before
+extending this representation. Do not reapply the rejected all-ordinary scope
+without new evidence addressing the multi-aggregate scalar regression.
