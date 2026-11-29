@@ -3256,9 +3256,80 @@ enum AccValue {
     Extreme(Option<Value>),
 }
 
+#[cfg(test)]
+thread_local! { static HEAP_GROUP_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+struct HeapGroupCount(bool);
+#[cfg(test)]
+impl HeapGroupCount {
+    fn new() -> Self {
+        Self(HEAP_GROUP_COUNT.with(|flag| flag.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for HeapGroupCount {
+    fn drop(&mut self) {
+        HEAP_GROUP_COUNT.with(|flag| flag.set(self.0));
+    }
+}
+fn heap_group_count_forced() -> bool {
+    #[cfg(test)]
+    {
+        HEAP_GROUP_COUNT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+enum GroupAcc {
+    Count(i64),
+    Values(Vec<AccValue>),
+}
+
+impl GroupAcc {
+    fn new(aggs: &[AggFn]) -> Self {
+        if matches!(aggs, [AggFn::CountStar | AggFn::CountColumn(_)]) && !heap_group_count_forced()
+        {
+            Self::Count(0)
+        } else {
+            Self::Values(fresh_acc(aggs))
+        }
+    }
+
+    fn update(
+        &mut self,
+        seen: &mut [Option<DistinctSet>],
+        row: InputRow<'_>,
+        aggs: &[AggFn],
+    ) -> Result<(), DbError> {
+        match self {
+            Self::Count(count) => {
+                // Reuse the same checked update and commit only after it succeeds.
+                let mut acc = [AccValue::Count(*count)];
+                update_acc(&mut acc, seen, row, aggs)?;
+                let [AccValue::Count(next)] = acc else {
+                    unreachable!("an inline COUNT remains a count");
+                };
+                *count = next;
+                Ok(())
+            }
+            Self::Values(acc) => update_acc(acc, seen, row, aggs),
+        }
+    }
+
+    fn materialize(self, key: Vec<Value>) -> Vec<Value> {
+        match self {
+            Self::Count(count) => materialize_owned_group(key, [AccValue::Count(count)]),
+            Self::Values(acc) => materialize_owned_group(key, acc),
+        }
+    }
+}
+
 struct AggGroup {
     key: Vec<Value>,
-    acc: Vec<AccValue>,
+    acc: GroupAcc,
     seen: Vec<Option<DistinctSet>>,
 }
 
@@ -4023,7 +4094,7 @@ impl<'a> GroupSink<'a> {
         Ok(self
             .groups
             .into_iter()
-            .map(|group| materialize_owned_group(group.key, group.acc))
+            .map(|group| group.acc.materialize(group.key))
             .collect())
     }
 }
@@ -4061,7 +4132,7 @@ fn absorb_row(
         #[cfg(test)]
         let _timer = crate::storage::Timer::new(|p| &mut p.group_update);
         let group = &mut groups[slot];
-        return update_acc(&mut group.acc, &mut group.seen, row, &plan.aggs);
+        return group.acc.update(&mut group.seen, row, &plan.aggs);
     }
     #[cfg(test)]
     let timer = crate::storage::Timer::new(|p| &mut p.group_prepare);
@@ -4069,13 +4140,13 @@ fn absorb_row(
     for &ordinal in &plan.group_ordinals {
         key.push(cell(row, ordinal)?.clone());
     }
-    let mut acc = fresh_acc(&plan.aggs);
+    let mut acc = GroupAcc::new(&plan.aggs);
     let mut seen = fresh_seen(&plan.aggs);
     #[cfg(test)]
     drop(timer);
     #[cfg(test)]
     let timer = crate::storage::Timer::new(|p| &mut p.group_update);
-    update_acc(&mut acc, &mut seen, row, &plan.aggs)?;
+    acc.update(&mut seen, row, &plan.aggs)?;
     #[cfg(test)]
     drop(timer);
     #[cfg(test)]
@@ -4115,7 +4186,7 @@ fn absorb_row_double_lookup(
         #[cfg(test)]
         let _timer = crate::storage::Timer::new(|p| &mut p.group_update);
         let group = &mut groups[slot];
-        return update_acc(&mut group.acc, &mut group.seen, row, &plan.aggs);
+        return group.acc.update(&mut group.seen, row, &plan.aggs);
     }
     #[cfg(test)]
     let timer = crate::storage::Timer::new(|p| &mut p.group_prepare);
@@ -4123,13 +4194,13 @@ fn absorb_row_double_lookup(
     for &ordinal in &plan.group_ordinals {
         key.push(cell(row, ordinal)?.clone());
     }
-    let mut acc = fresh_acc(&plan.aggs);
+    let mut acc = GroupAcc::new(&plan.aggs);
     let mut seen = fresh_seen(&plan.aggs);
     #[cfg(test)]
     drop(timer);
     #[cfg(test)]
     let timer = crate::storage::Timer::new(|p| &mut p.group_update);
-    update_acc(&mut acc, &mut seen, row, &plan.aggs)?;
+    acc.update(&mut seen, row, &plan.aggs)?;
     #[cfg(test)]
     drop(timer);
     #[cfg(test)]
@@ -4649,9 +4720,13 @@ fn copy_group_materialization_forced() -> bool {
     }
 }
 
-fn materialize_owned_group(mut key: Vec<Value>, acc: Vec<AccValue>) -> Vec<Value> {
+fn materialize_owned_group(
+    mut key: Vec<Value>,
+    acc: impl IntoIterator<Item = AccValue, IntoIter: ExactSizeIterator>,
+) -> Vec<Value> {
+    let acc = acc.into_iter();
     if copy_group_materialization_forced() {
-        return materialize_group(&key, &acc);
+        return materialize_group(&key, &acc.collect::<Vec<_>>());
     }
     // GroupSink has finished updating these values. Reuse their ownership
     // rather than cloning text keys and extrema into another allocation.
@@ -28002,6 +28077,187 @@ mod tests {
         println!("milestone67 samples=5 warmup=1");
         for rows in [1_000, 10_000, 100_000] {
             milestone67_profile(rows, 5);
+        }
+    }
+
+    #[test]
+    fn inline_group_count_matches_heap_errors_and_layout() {
+        assert!(std::mem::size_of::<GroupAcc>() <= std::mem::size_of::<Vec<AccValue>>());
+        for agg in [AggFn::CountStar, AggFn::CountColumn(0)] {
+            for initial in [0, i64::MAX - 1, i64::MAX] {
+                for input in [
+                    vec![],
+                    vec![Value::Null],
+                    vec![Value::Integer(1)],
+                    vec![Value::Text("héllo".into())],
+                ] {
+                    for row in [InputRow::One(&input), InputRow::Pair(&[], &input)] {
+                        let mut fast = GroupAcc::Count(initial);
+                        let mut old = GroupAcc::Values(vec![AccValue::Count(initial)]);
+                        let actual = fast.update(&mut [], row, std::slice::from_ref(&agg));
+                        let expected = old.update(&mut [], row, std::slice::from_ref(&agg));
+                        assert_eq!(
+                            actual.as_ref().err().map(ToString::to_string),
+                            expected.as_ref().err().map(ToString::to_string)
+                        );
+                        let result = fast.materialize(vec![]);
+                        assert_eq!(result, old.materialize(vec![]));
+                        assert_eq!(result.capacity(), result.len());
+                        if actual.is_err() {
+                            assert_eq!(result, vec![Value::Integer(initial)]);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            GroupAcc::new(&[AggFn::CountStar]),
+            GroupAcc::Count(0)
+        ));
+        for aggs in [
+            vec![],
+            vec![AggFn::CountDistinct(0)],
+            vec![AggFn::Sum(0)],
+            vec![AggFn::CountStar, AggFn::CountColumn(0)],
+        ] {
+            assert!(matches!(GroupAcc::new(&aggs), GroupAcc::Values(_)));
+        }
+        let _guard = HeapGroupCount::new();
+        assert!(matches!(
+            GroupAcc::new(&[AggFn::CountStar]),
+            GroupAcc::Values(_)
+        ));
+    }
+
+    fn milestone68_queries() -> [(&'static str, &'static str); 12] {
+        [
+            (
+                "text-extrema-distinct",
+                "SELECT name, MIN(name), MAX(name), AVG(id), COUNT(DISTINCT bucket), SUM(DISTINCT id) FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "empty-scalar",
+                "SELECT COUNT(*), SUM(id), AVG(id), MIN(name), MAX(name) FROM users WHERE id < 0;",
+            ),
+            (
+                "hidden-having",
+                "SELECT name FROM users GROUP BY name HAVING COUNT(*) > 1 ORDER BY name;",
+            ),
+            (
+                "left-join-all",
+                "SELECT * FROM users LEFT JOIN labels ON users.bucket = labels.bucket ORDER BY users.id;",
+            ),
+            (
+                "text-group",
+                "SELECT name, COUNT(*) FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "text-group-limit",
+                "SELECT name, COUNT(*) FROM users GROUP BY name ORDER BY name LIMIT 10;",
+            ),
+            (
+                "text-group-reordered",
+                "SELECT COUNT(*), name FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "text-group-duplicate",
+                "SELECT name AS first_name, name AS other_name, COUNT(*) FROM users GROUP BY name ORDER BY first_name;",
+            ),
+            (
+                "bucket-group",
+                "SELECT bucket, COUNT(*) FROM users GROUP BY bucket ORDER BY bucket;",
+            ),
+            (
+                "having",
+                "SELECT name, COUNT(*) FROM users GROUP BY name HAVING COUNT(*) > 1 ORDER BY name;",
+            ),
+            (
+                "scalar",
+                "SELECT COUNT(*), SUM(id), AVG(id), MIN(name), MAX(name) FROM users;",
+            ),
+            (
+                "join-all",
+                "SELECT * FROM users JOIN labels ON users.bucket = labels.bucket ORDER BY users.id;",
+            ),
+        ]
+    }
+
+    fn milestone68_profile(rows: i64, samples: usize) {
+        let (_dir, base) = seed_delete_db("m68-base", rows, 0x3100);
+        let mut setup = Database::open(&base).unwrap();
+        setup.execute("CREATE TABLE labels (bucket INT, tag TEXT); INSERT INTO labels VALUES (0, 'a'),(1, 'b'),(2, 'c'),(3, 'd'); CREATE INDEX idx_labels_bucket ON labels(bucket);").unwrap();
+        drop(setup);
+        let bytes = db_file(&base);
+        let _phases = crate::storage::enable_phases();
+        let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
+        let reference = milestone54_model("count", rows).0;
+        let expected_groups = milestone60_read_model("text-group", &reference).1;
+        for (kind, sql) in milestone68_queries() {
+            for sample in 0..samples {
+                let run = |copy: bool| {
+                    let _guard = copy.then(HeapGroupCount::new);
+                    crate::storage::set_phases_enabled(false);
+                    let (_dir, path, mut db) =
+                        open_copy(&base, &format!("m68-{kind}-{sample}-{copy}"));
+                    db.execute(sql).unwrap();
+                    crate::storage::reset_phases();
+                    crate::storage::set_phases_enabled(recording);
+                    let started = std::time::Instant::now();
+                    let result = db.execute(sql).unwrap();
+                    let wall = started.elapsed().as_nanos();
+                    let p = crate::storage::take_phases();
+                    if kind == "text-group" {
+                        let StatementResult::Query(query) = &result[0] else {
+                            panic!("expected query");
+                        };
+                        assert_eq!(query.rows, expected_groups);
+                    }
+                    crate::storage::set_phases_enabled(false);
+                    println!(
+                        "milestone68 kind={kind} rows={rows} sample={sample} copy={copy} recording={recording} wall_ns={wall} collect_ns={} materialize_ns={} sort_ns={} project_ns={} hash_ns={} lookup_ns={} prepare_ns={} update_ns={} publish_ns={}",
+                        p.group_collect.as_nanos(),
+                        p.group_materialize.as_nanos(),
+                        p.result_sort.as_nanos(),
+                        p.result_project.as_nanos(),
+                        p.group_hash.as_nanos(),
+                        p.group_lookup.as_nanos(),
+                        p.group_prepare.as_nanos(),
+                        p.group_update.as_nanos(),
+                        p.group_publish.as_nanos()
+                    );
+                    assert_eq!(db_file(&path), bytes);
+                    assert_eq!(wal_len(&path), 0);
+                    assert_checksums(&path);
+                    if !recording {
+                        assert_eq!(p, crate::storage::Profile::default());
+                    }
+                    assert_eq!(p.wal_bytes, 0);
+                    result
+                };
+                let (fast, old) = if sample % 2 == 0 {
+                    (run(false), run(true))
+                } else {
+                    let old = run(true);
+                    (run(false), old)
+                };
+                assert_eq!(fast, old, "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn milestone68_queries_match_heap_count() {
+        milestone68_profile(24, 1);
+        let _collision = ForceHashCollision::new();
+        milestone68_profile(24, 1);
+    }
+
+    #[test]
+    #[ignore = "release inline group count comparison"]
+    fn profile_milestone68() {
+        println!("milestone68 samples=5 warmup=1");
+        for rows in [1_000, 10_000, 100_000] {
+            milestone68_profile(rows, 5);
         }
     }
 
