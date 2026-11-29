@@ -4087,3 +4087,97 @@ RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::pr
 Next: reassess remaining key/accumulator allocations and query mix before
 extending this representation. Do not reapply the rejected all-ordinary scope
 without new evidence addressing the multi-aggregate scalar regression.
+
+## Milestone 68 — inline ordinary COUNT accumulators in groups
+
+Decision: merge. M67 was verified merged as PR #63 at
+`d8c62cee774b5e63db93dbd5d0680bca9b8f535b`; main was clean and synced.
+The remaining group-preparation path still allocated a Vec<AccValue> for one
+COUNT value. This experiment removes that allocation rather than preallocating
+space for estimated groups or broadening M67's rejected all-ordinary scope.
+
+### Change and correctness boundary
+
+GroupAcc holds either one inline i64 count or the existing accumulator vector.
+Only grouped plans with exactly one ordinary COUNT(*) or COUNT(column) select
+the inline form. COUNT(DISTINCT), other aggregate types, multiple aggregates and
+scalar execution retain their existing accumulator storage. The inline update
+uses a local one-element array and the same update_acc validation, publishing
+the new count only after success. NULL handling, overflow, error propagation,
+DISTINCT reservation guarantees and collision/encounter ordering are unchanged.
+
+Owned materialization accepts an exact-size iterator, allowing the inline count
+to become an output cell without constructing an intermediate heap vector.
+Existing vector-backed and scalar paths use the same conversion as before;
+compact result capacity is retained. No page/WAL format, recovery or
+synchronization changes and no rejected experiment is restored.
+
+Tests confirm the GroupAcc field is no larger than the previous Vec field on
+the tested target. They compare inline/vector count updates for COUNT(*) and
+COUNT(column), ordinary and near-overflow states, NULL/missing/text/integer
+inputs and single/joined row views. Exact errors, state preservation after
+failure, result equality and compact output capacity are checked. Constructor
+tests keep DISTINCT, other and multiple aggregates on the vector path.
+
+Twelve SQL shapes compare full results with normal and forced-collision hashing;
+the primary text-group query also checks an independent model. Every benchmark
+copy verifies unchanged database bytes, checksums and empty WAL outside timing.
+The existing overflow, atomicity, collision, materialization and recovery tests
+pass. Final validation: formatting, strict all-target Clippy, locked all-target
+build, and **656 passed, 0 failed, 65 ignored**, including the doctest. All three
+ignored release benchmark runs passed.
+
+### Measurements
+
+Apple M5, rustc 1.100.0, release-test build. Two recording-off runs and one
+recorded run each cover 12 workloads at 1k/10k/100k inputs, five alternating pairs
+of fresh copies with one warmup per copy: 1,080 timed queries. No builds or other
+tests overlap timing. A test-only guard forces vector-backed grouped counts;
+both arms share the final wrapper and iterator-based materialization. This
+isolates representation rather than comparing separately compiled executables.
+`copy=true` denotes the heap-count arm. Production has no comparison guard.
+
+100k-row wall medians in milliseconds, inline / heap count:
+
+| Workload | Pass 1 | Pass 2 |
+| --- | ---: | ---: |
+| text-extrema-distinct | 56.288 / 55.809 | 54.115 / 54.327 |
+| empty-scalar | 0.019 / 0.019 | 0.017 / 0.016 |
+| hidden-having | 12.344 / 14.137 | 11.894 / 13.463 |
+| left-join-all | 7.432 / 7.455 | 7.008 / 7.003 |
+| text-group | 11.952 / 14.124 | 12.756 / 15.686 |
+| text-group-limit | 13.748 / 15.607 | 14.806 / 16.506 |
+| text-group-reordered | 16.413 / 18.294 | 16.336 / 18.404 |
+| text-group-duplicate | 16.548 / 18.425 | 17.024 / 18.921 |
+| bucket-group | 2.955 / 2.962 | 3.177 / 3.094 |
+| having | 12.511 / 14.575 | 12.474 / 14.566 |
+| scalar | 4.357 / 4.496 | 4.299 / 4.332 |
+| join-all | 6.371 / 6.425 | 6.104 / 6.216 |
+
+Text grouping improves 15.4–18.7%, LIMIT grouping 10.3–11.9%, reordered output
+10.3–11.2%, duplicated output 10.0–10.2%, and HAVING workloads 11.7–14.4%.
+Bucket grouping is nearly tied in pass one and 2.7% slower in pass two; its
+recorded run is also 2.7% slower. It saves few allocations and still pays the
+inline update path on every row. Other controls are mixed; no universal speedup
+or zero-overhead claim is made. The repeatable many-group benefit justifies the
+change despite this small-result tradeoff.
+
+Recorded text-group preparation is 2.710 / 3.344 ms and materialization (including
+consumed state destruction) is 3.029 / 4.077 ms. Collection is 27.166 / 27.918 ms,
+update 2.635 / 2.621 ms and wall 32.445 / 34.111 ms (inline / heap). Per-row clock
+recording substantially inflates runtime, so headline gains use recording-off
+pairs. Phase medians do not sum to wall medians. Five warm samples do not
+establish cold-cache behavior or tail latency; raw samples and all-size ranges
+are retained. The layout/constructor tests establish an eliminated per-group
+accumulator allocation without a larger field, not measured peak RSS savings.
+
+```sh
+cargo test --locked --lib inline_group_count_matches_heap_errors_and_layout
+cargo test --locked --lib milestone68_queries_match_heap_count
+cargo test --release --locked --lib executor::tests::profile_milestone68 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::profile_milestone68 -- --ignored --nocapture --exact
+```
+
+Next: reassess grouping-key allocation/materialization and the broader query
+mix. Do not generalize inline state to larger accumulator variants without
+checking group layout, repeated-update controls and failure behavior.
