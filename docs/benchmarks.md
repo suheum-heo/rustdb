@@ -3898,3 +3898,91 @@ RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::pr
 Next: investigate new-group publication/map growth with recording-off paired
 measurements. Avoid extrapolating instrumented per-row timer percentages into
 production speedups or weakening multi-aggregate/DISTINCT failure guarantees.
+
+## Milestone 66 — retain the group-map entry through insertion
+
+Decision: merge. M65 was verified merged as PR #61 at
+`bcc10365bfa0003fec5d8f9691c123cda6c5746e`. Local main was clean and matched
+origin/main. M65 identified new-group publication as a remaining cost; inspection
+showed a map get followed by a second entry lookup when publishing a new group.
+
+The candidate obtains one map entry, checks all candidate keys through it,
+and retains it while preparing the key and validating the aggregate update.
+Only after success does it publish the new group and index through that entry.
+It does not estimate cardinality or preallocate from input row count. Existing
+map growth policy remains in use, but obtaining a vacant entry can grow capacity
+before aggregate validation rather than after it. A failure may therefore leave
+different transient capacity; it leaves no published group or map membership.
+
+Full key comparisons, collision-list order, encounter order, scalar execution,
+aggregate error semantics, DISTINCT staging and M65's single-aggregate fast path
+are preserved. Page/WAL formats, recovery and synchronization are unchanged.
+No rejected experiment is reintroduced.
+
+### Validation
+
+A test-only scoped guard runs the unchanged double-lookup absorb_row path.
+Twelve SQL shapes compare complete results with normal and forced-collision
+hashing. The primary text-group query also uses an independent result model.
+Existing failed joined DISTINCT admission tests now explicitly assert that the
+failed new key has no map entry, both on an empty map and after a successful
+prior group. Existing collision, ordering, overflow and recovery tests pass.
+
+Formatting, strict all-target Clippy, locked all-target build and full locked
+tests passed: **652 passed, 0 failed, 63 ignored**, including the doctest.
+All three ignored release benchmark runs passed. Each database copy checks
+unchanged database bytes, page checksums and an empty WAL outside timing.
+
+### Measurements
+
+Apple M5, rustc 1.100.0, release-test build. Two recording-off passes and one
+recorded pass cover 12 workloads at 1k/10k/100k inputs, five alternating pairs of
+fresh copies and one warmup query per copy: 1,080 timed queries. No builds or
+other tests overlap timing. The paired old arm is the current M65 path; prior
+milestone measurements are motivation, not the denominator for speed claims.
+
+100k-row wall medians in milliseconds, single / double lookup:
+
+| Workload | Pass 1 | Pass 2 |
+| --- | ---: | ---: |
+| text-extrema-distinct | 51.814 / 52.539 | 51.974 / 52.031 |
+| empty-scalar | 0.017 / 0.017 | 0.017 / 0.016 |
+| hidden-having | 14.861 / 15.461 | 14.548 / 15.076 |
+| left-join-all | 6.415 / 6.569 | 6.787 / 6.871 |
+| text-group | 14.725 / 15.833 | 14.664 / 16.130 |
+| text-group-limit | 16.107 / 17.347 | 16.165 / 17.063 |
+| text-group-reordered | 17.968 / 19.046 | 18.194 / 18.769 |
+| text-group-duplicate | 18.877 / 19.938 | 19.311 / 19.982 |
+| bucket-group | 3.069 / 3.064 | 2.965 / 2.929 |
+| having | 14.891 / 15.512 | 15.042 / 15.610 |
+| scalar | 4.187 / 4.148 | 4.218 / 4.193 |
+| join-all | 5.793 / 6.053 | 6.048 / 5.951 |
+
+Text grouping improves 7.0–9.1%, LIMIT grouping 5.3–7.1%, reordered output
+3.1–5.7%, duplicate output 3.4–5.3%, and visible/hidden HAVING roughly 3.5–4.0%.
+Text extrema with DISTINCT gains little. Bucket grouping is 0.2–1.2% slower;
+scalar and join controls are mixed, including regressions. The merge rests on
+repeatable gains for many-group workloads and a narrow correctness boundary,
+not a claim that every query benefits. Five warm samples do not establish
+cold-cache behavior or tail latency. Raw samples and all-size ranges accompany
+the external report.
+
+Recorded text-group lookup rises from 3.333 to 4.593 ms while publication falls
+from 5.684 to 2.636 ms. Map-entry acquisition and possible growth moved into the
+lookup interval, so the publication drop alone overstates the saved work.
+The median of each sample's lookup-plus-publication is 7.246 / 9.011 ms
+(single / double). Collection is 27.521 / 29.263 ms, and wall 33.635 / 35.478 ms.
+Hashing, preparation and update remain similar. Per-row clock recording inflates
+runtime substantially; the headline comparisons use recording-off pairs, and
+phase medians are not an additive accounting of the wall median. Production has
+no recorder or reference-path guard.
+
+```sh
+cargo test --locked --lib milestone66_queries_match_double_lookup
+cargo test --release --locked --lib executor::tests::profile_milestone66 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::profile_milestone66 -- --ignored --nocapture --exact
+```
+
+Next: investigate new-group key/accumulator preparation with allocation evidence.
+Do not reserve for an entire input table without measuring the memory cost on
+low-cardinality, filtered and joined workloads.
