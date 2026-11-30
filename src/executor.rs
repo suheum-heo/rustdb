@@ -4099,6 +4099,46 @@ impl<'a> GroupSink<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! { static COMPACT_GROUP_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+struct CompactGroupKey(bool);
+#[cfg(test)]
+impl CompactGroupKey {
+    fn new() -> Self {
+        Self(COMPACT_GROUP_KEY.with(|flag| flag.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for CompactGroupKey {
+    fn drop(&mut self) {
+        COMPACT_GROUP_KEY.with(|flag| flag.set(self.0));
+    }
+}
+fn compact_group_key_forced() -> bool {
+    #[cfg(test)]
+    {
+        COMPACT_GROUP_KEY.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn group_key_capacity(key_width: usize, aggs: &[AggFn]) -> usize {
+    // A single key plus one ordinary COUNT is always materialized as two cells.
+    // Reserve the result cell now rather than reallocating this buffer at finish.
+    if key_width == 1
+        && matches!(aggs, [AggFn::CountStar | AggFn::CountColumn(_)])
+        && !compact_group_key_forced()
+    {
+        2
+    } else {
+        key_width
+    }
+}
+
 fn absorb_row(
     row: InputRow<'_>,
     plan: &AggPlan,
@@ -4136,7 +4176,7 @@ fn absorb_row(
     }
     #[cfg(test)]
     let timer = crate::storage::Timer::new(|p| &mut p.group_prepare);
-    let mut key = Vec::with_capacity(plan.group_ordinals.len());
+    let mut key = Vec::with_capacity(group_key_capacity(plan.group_ordinals.len(), &plan.aggs));
     for &ordinal in &plan.group_ordinals {
         key.push(cell(row, ordinal)?.clone());
     }
@@ -4190,7 +4230,7 @@ fn absorb_row_double_lookup(
     }
     #[cfg(test)]
     let timer = crate::storage::Timer::new(|p| &mut p.group_prepare);
-    let mut key = Vec::with_capacity(plan.group_ordinals.len());
+    let mut key = Vec::with_capacity(group_key_capacity(plan.group_ordinals.len(), &plan.aggs));
     for &ordinal in &plan.group_ordinals {
         key.push(cell(row, ordinal)?.clone());
     }
@@ -28258,6 +28298,175 @@ mod tests {
         println!("milestone68 samples=5 warmup=1");
         for rows in [1_000, 10_000, 100_000] {
             milestone68_profile(rows, 5);
+        }
+    }
+
+    #[test]
+    fn prepared_group_keys_preserve_values_and_avoid_growth() {
+        for agg in [AggFn::CountStar, AggFn::CountColumn(0)] {
+            for value in [
+                Value::Null,
+                Value::Integer(i64::MIN),
+                Value::Boolean(true),
+                Value::Text("héllo世界".repeat(1000)),
+            ] {
+                let aggs = std::slice::from_ref(&agg);
+                let mut key = Vec::with_capacity(group_key_capacity(1, aggs));
+                key.push(value.clone());
+                assert_eq!(key.capacity(), 2);
+                let pointer = key.as_ptr();
+                let actual = GroupAcc::Count(7).materialize(key);
+                assert_eq!(actual, vec![value, Value::Integer(7)]);
+                assert_eq!(actual.capacity(), 2);
+                assert_eq!(actual.as_ptr(), pointer);
+                let _guard = CompactGroupKey::new();
+                assert_eq!(group_key_capacity(1, aggs), 1);
+            }
+        }
+        for aggs in [
+            vec![],
+            vec![AggFn::Sum(0)],
+            vec![AggFn::CountDistinct(0)],
+            vec![AggFn::CountStar, AggFn::CountColumn(0)],
+        ] {
+            assert_eq!(group_key_capacity(1, &aggs), 1);
+        }
+        assert_eq!(group_key_capacity(0, &[AggFn::CountStar]), 0);
+        assert_eq!(group_key_capacity(2, &[AggFn::CountStar]), 2);
+    }
+
+    fn milestone69_queries() -> [(&'static str, &'static str); 12] {
+        [
+            (
+                "text-extrema-distinct",
+                "SELECT name, MIN(name), MAX(name), AVG(id), COUNT(DISTINCT bucket), SUM(DISTINCT id) FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "empty-scalar",
+                "SELECT COUNT(*), SUM(id), AVG(id), MIN(name), MAX(name) FROM users WHERE id < 0;",
+            ),
+            (
+                "hidden-having",
+                "SELECT name FROM users GROUP BY name HAVING COUNT(*) > 1 ORDER BY name;",
+            ),
+            (
+                "left-join-all",
+                "SELECT * FROM users LEFT JOIN labels ON users.bucket = labels.bucket ORDER BY users.id;",
+            ),
+            (
+                "text-group",
+                "SELECT name, COUNT(*) FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "text-group-limit",
+                "SELECT name, COUNT(*) FROM users GROUP BY name ORDER BY name LIMIT 10;",
+            ),
+            (
+                "text-group-reordered",
+                "SELECT COUNT(*), name FROM users GROUP BY name ORDER BY name;",
+            ),
+            (
+                "text-group-duplicate",
+                "SELECT name AS first_name, name AS other_name, COUNT(*) FROM users GROUP BY name ORDER BY first_name;",
+            ),
+            (
+                "bucket-group",
+                "SELECT bucket, COUNT(*) FROM users GROUP BY bucket ORDER BY bucket;",
+            ),
+            (
+                "having",
+                "SELECT name, COUNT(*) FROM users GROUP BY name HAVING COUNT(*) > 1 ORDER BY name;",
+            ),
+            (
+                "scalar",
+                "SELECT COUNT(*), SUM(id), AVG(id), MIN(name), MAX(name) FROM users;",
+            ),
+            (
+                "join-all",
+                "SELECT * FROM users JOIN labels ON users.bucket = labels.bucket ORDER BY users.id;",
+            ),
+        ]
+    }
+
+    fn milestone69_profile(rows: i64, samples: usize) {
+        let (_dir, base) = seed_delete_db("m69-base", rows, 0x3100);
+        let mut setup = Database::open(&base).unwrap();
+        setup.execute("CREATE TABLE labels (bucket INT, tag TEXT); INSERT INTO labels VALUES (0, 'a'),(1, 'b'),(2, 'c'),(3, 'd'); CREATE INDEX idx_labels_bucket ON labels(bucket);").unwrap();
+        drop(setup);
+        let bytes = db_file(&base);
+        let _phases = crate::storage::enable_phases();
+        let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
+        let reference = milestone54_model("count", rows).0;
+        let expected_groups = milestone60_read_model("text-group", &reference).1;
+        for (kind, sql) in milestone69_queries() {
+            for sample in 0..samples {
+                let run = |copy: bool| {
+                    let _guard = copy.then(CompactGroupKey::new);
+                    crate::storage::set_phases_enabled(false);
+                    let (_dir, path, mut db) =
+                        open_copy(&base, &format!("m69-{kind}-{sample}-{copy}"));
+                    db.execute(sql).unwrap();
+                    crate::storage::reset_phases();
+                    crate::storage::set_phases_enabled(recording);
+                    let started = std::time::Instant::now();
+                    let result = db.execute(sql).unwrap();
+                    let wall = started.elapsed().as_nanos();
+                    let p = crate::storage::take_phases();
+                    if kind == "text-group" {
+                        let StatementResult::Query(query) = &result[0] else {
+                            panic!("expected query");
+                        };
+                        assert_eq!(query.rows, expected_groups);
+                    }
+                    crate::storage::set_phases_enabled(false);
+                    println!(
+                        "milestone69 kind={kind} rows={rows} sample={sample} copy={copy} recording={recording} wall_ns={wall} collect_ns={} materialize_ns={} sort_ns={} project_ns={} hash_ns={} lookup_ns={} prepare_ns={} update_ns={} publish_ns={}",
+                        p.group_collect.as_nanos(),
+                        p.group_materialize.as_nanos(),
+                        p.result_sort.as_nanos(),
+                        p.result_project.as_nanos(),
+                        p.group_hash.as_nanos(),
+                        p.group_lookup.as_nanos(),
+                        p.group_prepare.as_nanos(),
+                        p.group_update.as_nanos(),
+                        p.group_publish.as_nanos()
+                    );
+                    assert_eq!(db_file(&path), bytes);
+                    assert_eq!(wal_len(&path), 0);
+                    assert_checksums(&path);
+                    if !recording {
+                        assert_eq!(p, crate::storage::Profile::default());
+                    }
+                    assert_eq!(p.wal_bytes, 0);
+                    result
+                };
+                let (fast, old) = if sample % 2 == 0 {
+                    (run(false), run(true))
+                } else {
+                    let old = run(true);
+                    (run(false), old)
+                };
+                assert_eq!(fast, old, "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn milestone69_queries_match_compact_keys() {
+        milestone69_profile(24, 1);
+        let _collision = ForceHashCollision::new();
+        milestone69_profile(24, 1);
+    }
+
+    #[test]
+    #[ignore = "release prepared group key capacity comparison"]
+    fn profile_milestone69() {
+        println!(
+            "milestone69 samples=5 warmup=1 value_bytes={}",
+            std::mem::size_of::<Value>()
+        );
+        for rows in [1_000, 10_000, 100_000] {
+            milestone69_profile(rows, 5);
         }
     }
 
