@@ -4181,3 +4181,101 @@ RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::pr
 Next: reassess grouping-key allocation/materialization and the broader query
 mix. Do not generalize inline state to larger accumulator variants without
 checking group layout, repeated-update controls and failure behavior.
+
+## Milestone 69 — prepare single-key COUNT buffers for materialization
+
+Decision: merge with the explicit transient-capacity tradeoff below. M68 was
+verified merged as PR #64 at `19d9dd4737e97c35733cf180e262bbe1197231d4`;
+local main was clean and synced. Its remaining materialization path reserves
+space when appending the count to each one-cell key vector.
+
+### Change and capacity tradeoff
+
+For exactly one grouping key and one ordinary COUNT(*) or COUNT(column), reserve
+two Value slots when constructing the key. Its logical length remains one until
+materialization appends the count. Other aggregate shapes, DISTINCT, multiple
+keys and scalar queries retain existing capacity behavior. Hashing, equality,
+key values, aggregate updates, collision order and error behavior are unchanged.
+No page/WAL format, recovery or synchronization changes; no rejected experiment
+is restored. This is a per-observed-group reservation, not preallocation from
+input table size or a guessed group count.
+
+On the measured build Value is 32 bytes. Before materialization, each eligible
+group therefore requests 32 additional bytes of key capacity compared with the
+compact-key path: 3,200,000 bytes (about 3.05 MiB) per 100,000 eligible groups.
+This capacity is used by the count cell during materialization, and final
+capacity/length are both two. It does not enlarge returned results or retained
+LIMIT results. This calculation concerns requested vector capacity, not measured
+peak RSS or allocator overhead. Earlier capacity can increase live memory during
+collection; no claim of lower total memory or lower peak allocation is made.
+
+### Correctness and validation
+
+Tests cover both COUNT forms with NULL, integer, boolean and long Unicode text
+keys. They compare complete materialized values, assert compact final capacity,
+and verify that materialization preserves the buffer pointer (no growth).
+Constructor tests retain compact keys for DISTINCT, other/multiple aggregates,
+zero keys and composite keys. A scoped test guard forces original compact-key
+capacity for paired comparisons.
+
+Twelve SQL shapes compare full results under normal and forced-collision hashing;
+the primary text-group query also checks an independent model. Each benchmark
+copy verifies unchanged database bytes, page checksums and empty WAL outside
+timing. Existing error, collision, ordering, materialization and recovery tests
+pass. Formatting, strict all-target Clippy, locked all-target build and full
+locked tests passed: **658 passed, 0 failed, 66 ignored**, including the doctest.
+All three ignored release benchmark runs passed.
+
+### Measurements
+
+Apple M5, rustc 1.100.0, release-test build. Two recording-off passes and one
+recorded pass each cover twelve workloads at 1k/10k/100k input rows, five
+alternating pairs of fresh copies with one warmup per copy: 1,080 timed queries.
+No builds or other tests overlap timing. Both arms share final code and differ
+only in initial key capacity; `copy=true` selects the old compact capacity.
+
+100k-input-row wall medians in milliseconds, prepared / compact keys:
+
+| Workload | Pass 1 | Pass 2 |
+| --- | ---: | ---: |
+| text-extrema-distinct | 57.385 / 55.153 | 54.583 / 53.298 |
+| empty-scalar | 0.020 / 0.020 | 0.020 / 0.018 |
+| hidden-having | 11.309 / 13.274 | 10.211 / 12.523 |
+| left-join-all | 7.327 / 7.356 | 6.653 / 7.123 |
+| text-group | 10.091 / 12.645 | 10.829 / 12.451 |
+| text-group-limit | 11.514 / 14.150 | 11.405 / 14.447 |
+| text-group-reordered | 14.306 / 16.826 | 14.408 / 16.714 |
+| text-group-duplicate | 14.706 / 16.520 | 14.964 / 16.601 |
+| bucket-group | 3.097 / 3.081 | 3.143 / 3.134 |
+| having | 10.207 / 12.102 | 10.296 / 12.339 |
+| scalar | 4.220 / 4.227 | 4.119 / 4.164 |
+| join-all | 5.706 / 5.671 | 5.714 / 5.779 |
+
+Text grouping improves 13.0–20.2%, LIMIT grouping 18.6–21.1%, reordered output
+13.8–15.0% and duplicated output 9.9–11.0%. Bucket grouping is 0.5–0.6% slower;
+it avoids very few reallocations. Controls are mixed: text extrema/DISTINCT is
+2.4–4.0% slower even though its capacity policy is unchanged, while some join
+medians are faster. These measurements do not establish universal gains or
+zero overhead. Five warm samples do not establish cold-cache or tail behavior.
+All raw samples and all-size median/range summaries are retained.
+
+Recorded text-group materialization falls from 3.124 to 0.963 ms. Preparation
+is similar at 2.677 / 2.642 ms (prepared / compact), collection 26.602 / 26.956 ms,
+and wall 29.557 / 31.876 ms. Per-row clock instrumentation inflates runtime;
+headline gains use recording-off pairs. Phase medians are not additive wall
+accounting. Production has no timing recorder or comparison guard.
+
+Repeatable large-result gains and eliminated per-group buffer growth justify
+the narrowly scoped extra collection-time capacity. Do not generalize this to
+wide keys or many aggregates without measuring their much larger memory tradeoff.
+
+```sh
+cargo test --locked --lib prepared_group_keys_preserve_values_and_avoid_growth
+cargo test --locked --lib milestone69_queries_match_compact_keys
+cargo test --release --locked --lib executor::tests::profile_milestone69 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::profile_milestone69 -- --ignored --nocapture --exact
+```
+
+Next: refresh the broader read/write workload profile before another grouping
+specialization. Materialization is now much smaller; use new measurements to
+choose the next bottleneck rather than extending the capacity policy by default.
