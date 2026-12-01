@@ -28471,6 +28471,20 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release broad post-M69 read/write workload survey"]
+    fn profile_milestone70() {
+        println!(
+            "milestone70 baseline=eb69bbef4aa1cef760b3077448b54a371b41913e cpu={} rustc={} samples=3 durable=true; milestone54 and milestone60 labels below are reruns on this baseline",
+            profile_command("sysctl", &["-n", "machdep.cpu.brand_string"]),
+            profile_command("rustc", &["--version"])
+        );
+        for rows in [1_000, 10_000, 100_000] {
+            milestone54_survey(rows, 3);
+            milestone60_reads(rows, 3);
+        }
+    }
+
+    #[test]
     fn ordered_validation_matches_hash_for_inserts_and_schema_edits() {
         let (_dir, base) = publish_image_fixture("m53-images");
         for (case, sql) in [
