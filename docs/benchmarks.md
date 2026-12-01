@@ -4279,3 +4279,130 @@ RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::pr
 Next: refresh the broader read/write workload profile before another grouping
 specialization. Materialization is now much smaller; use new measurements to
 choose the next bottleneck rather than extending the capacity policy by default.
+
+## Milestone 70 — broad post-M69 read/write profile
+
+Decision: merge the reproducible survey and report; no production behavior
+changes. M69 was verified merged as PR #65 at
+`eb69bbef4aa1cef760b3077448b54a371b41913e`; local main was clean and synced.
+The new ignored profile_milestone70 entry point explicitly identifies this
+baseline and reuses the established M54 write/read and M60 extended-read models.
+Their output labels are retained and denote reruns, not historical measurements.
+
+### Method and validation
+
+Apple M5, rustc 1.100.0, release-test build. Two independent passes each cover
+25 workloads at 1k/10k/100k input rows, three fresh-copy pairs per workload,
+alternating recording off/on: **900 timed statements** total. The fixture uses
+seed 0x3100, two user indexes and four indexed label rows. Durability is enabled.
+Reads warm their own query once; writes warm with COUNT, so their timed operation
+is the first mutation of each copy. Builds and other tests do not overlap timing.
+
+Independent models check query results and affected rows, table values, row IDs
+and next IDs. Writes reopen the database and compare both applicable indexes
+with reference postings; checksums and an empty WAL are verified. Read queries
+must leave database bytes unchanged. Recording-off and recording-on write arms
+must produce identical results and database bytes. This is not a new power-loss
+experiment; existing recovery/failure tests remain part of full validation.
+
+Both release passes completed all 450 samples and passed. Formatting, strict
+all-target Clippy, locked all-target build and the full locked suite passed:
+**658 passed, 0 failed, 67 ignored**, including the doctest. Only an ignored test
+entry point and documentation are added. No page/WAL formats, durability rules,
+error precedence or recovery guarantees change, and no rejected experiment is
+reintroduced.
+
+### Current statement times
+
+100k-input-row wall medians in milliseconds, recording disabled:
+
+| Workload | Pass 1 | Pass 2 |
+| --- | ---: | ---: |
+| select-index | 0.009 | 0.008 |
+| select-range | 0.013 | 0.012 |
+| select-scan | 1.732 | 1.720 |
+| count | 0.439 | 0.465 |
+| group | 2.967 | 2.937 |
+| join | 3.956 | 3.951 |
+| sort-limit | 0.532 | 0.537 |
+| update-index | 12.729 | 13.492 |
+| update-scan | 57.179 | 57.885 |
+| insert-one | 12.480 | 12.562 |
+| insert-batch | 12.221 | 12.644 |
+| one | 15.521 | 15.972 |
+| ten | 22.449 | 22.754 |
+| ten-no-bucket | 20.392 | 21.455 |
+| half | 63.521 | 62.113 |
+| alternating | 73.457 | 74.144 |
+| all | 77.956 | 78.400 |
+| text-count | 1.150 | 1.114 |
+| text-sort | 0.743 | 0.803 |
+| text-group | 9.778 | 9.906 |
+| distinct-bucket | 3.142 | 3.112 |
+| join-count | 3.198 | 3.252 |
+| join-group | 5.570 | 5.551 |
+| null-count | 0.632 | 0.598 |
+| group-having | 2.982 | 3.050 |
+
+These are current-baseline measurements, not before/after speedups. Three samples
+per arm and two runs support workload selection, not tail-latency guarantees.
+All-size medians/ranges and raw samples accompany the external report. No cold
+cache, concurrent load, multi-device, production percentile or peak-memory claim
+is made. Sync latency depends on the host/filesystem and can vary substantially.
+
+### Findings and next engineering target
+
+1. Large writes now dominate this matrix. Delete-all is 77.956–78.400 ms;
+   alternating deletes 73.457–74.144 ms; half deletes 62.113–63.521 ms; scan-based
+   updates 57.179–57.885 ms. The most expensive measured read is text grouping
+   at 9.778–9.906 ms. Continuing grouping specializations is not the default
+   priority after this refresh.
+2. Small writes are substantially durability-bound. The recorded indexed update
+   spends roughly 11 ms across WAL sync, database sync and WAL clearing, against
+   about 12 ms recorded wall. These phase medians are illustrative, not additive
+   accounting. Do not weaken synchronization or recovery to improve these numbers.
+3. The next focused target is scan-update application. Its recorded apply phase
+   repeats at 26.739 and 26.666 ms. Source inspection places this timer around
+   snapshot cloning plus Editor::rewrite_changes, including request validation,
+   row lookup, row rewriting and preparation of dirty pages. The matrix updates
+   names where active=TRUE, retaining indexed keys. Memory execution is 8.468 /
+   8.540 ms; compare is 4.485 / 4.550 ms; WAL encode is 2.870 / 2.909 ms. Finer
+   attribution is required before choosing which part of application to change.
+4. Large-delete index editing is the secondary target: delete-all records 23.918 /
+   23.784 ms, half deletes about 15.3 ms and alternating about 16 ms. This does
+   not justify restoring rejected M37/M38 validation/rewrite experiments or M55
+   sparse deletion. Ten-row deletion still emits 499 frames/2,045,996 WAL bytes;
+   changing it needs new evidence, not repetition of the rejected strategy.
+
+Representative durable outputs agree in both passes:
+
+| Workload | WAL bytes | Frames |
+| --- | ---: | ---: |
+| Indexed name update | 12,396 | 3 |
+| Scan name update | 6,309,996 | 1,539 |
+| Delete one | 36,996 | 9 |
+| Delete ten | 2,045,996 | 499 |
+| Delete half | 7,101,296 | 1,732 |
+| Delete alternating | 11,537,496 | 2,814 |
+| Delete all | 12,168,896 | 2,968 |
+
+### Instrumentation limits
+
+The newer per-row group timers materially inflate recording-on reads. Text
+GROUP BY is roughly 29.7–29.9 ms recorded versus 9.8–9.9 ms off; bucket GROUP BY
+is about 16 ms recorded versus 3 ms off. Never interpret the recording-on wall
+as production performance. Write subphase coverage also differs by path: zero
+heap/index subphase fields on scan updates mean these fields do not expose that
+path's work, not that no heap work occurred. Nested timers and median summaries
+must not be summed as disjoint wall-time components.
+
+Milestone 70 stops at an evidence-backed profiling checkpoint because the
+broad apply interval does not yet identify a safe optimization. Next: separately
+measure snapshot cloning, request validation/lookup, record decoding/encoding,
+page/slot rewrites and dirty-page preparation for scan updates, with paired
+recording-off controls. Preserve interleaved request/error precedence and all
+recovery checks. No speculative production change is bundled with this report.
+
+```sh
+cargo test --release --locked --lib executor::tests::profile_milestone70 -- --ignored --nocapture --exact
+```
