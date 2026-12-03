@@ -687,7 +687,75 @@ fn verify_slotted(bytes: &[u8], page_id: u32) -> Result<(), DbError> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! { static PER_CELL_COMPACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+pub(crate) struct ForcePerCellCompact(bool);
+#[cfg(test)]
+impl ForcePerCellCompact {
+    pub(crate) fn new() -> Self {
+        Self(PER_CELL_COMPACT.with(|flag| flag.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for ForcePerCellCompact {
+    fn drop(&mut self) {
+        PER_CELL_COMPACT.with(|flag| flag.set(self.0));
+    }
+}
+
 fn compact(page: &mut Page) -> Result<(), DbError> {
+    #[cfg(test)]
+    let _timer = super::profile::Timer::new(|p| &mut p.update_compact);
+    #[cfg(test)]
+    if PER_CELL_COMPACT.with(std::cell::Cell::get) {
+        return compact_per_cell(page);
+    }
+    let page_id = page_id_of(page);
+    let count = read_u16(page.as_slice(), OFF_SLOTS);
+    let mut live = Vec::new();
+    for slot in 0..count {
+        if let Some((offset, length)) = slot_entry(page.as_slice(), page_id, slot)? {
+            live.push((slot, offset, length));
+        }
+    }
+    // All slot checks complete before mutation. A fixed snapshot keeps sources
+    // stable while reverse-slot packing overwrites their former locations.
+    let mut source = [0u8; PAGE_SIZE];
+    source.copy_from_slice(page.as_slice());
+    let mut upper = PAGE_SIZE;
+    for &(slot, offset, length) in live.iter().rev() {
+        let Some(next_upper) = upper.checked_sub(length) else {
+            return Err(corrupt(page_id));
+        };
+        upper = next_upper;
+        let Ok(offset_u16) = u16::try_from(upper) else {
+            return Err(corrupt(page_id));
+        };
+        let Ok(length_u16) = u16::try_from(length) else {
+            return Err(corrupt(page_id));
+        };
+        page.as_mut_slice()[upper..upper + length]
+            .copy_from_slice(&source[offset..offset + length]);
+        write_slot(page.as_mut_slice(), slot, offset_u16, length_u16);
+    }
+    let lower = HEADER_LEN + usize::from(count) * SLOT_LEN;
+    if lower > upper {
+        return Err(corrupt(page_id));
+    }
+    let Ok(lower_u16) = u16::try_from(lower) else {
+        return Err(corrupt(page_id));
+    };
+    write_u16(page.as_mut_slice(), OFF_LOWER, lower_u16);
+    let Ok(upper_u16) = u16::try_from(upper) else {
+        return Err(corrupt(page_id));
+    };
+    write_u16(page.as_mut_slice(), OFF_UPPER, upper_u16);
+    Ok(())
+}
+
+#[cfg(test)]
+fn compact_per_cell(page: &mut Page) -> Result<(), DbError> {
     let page_id = page_id_of(page);
     let count = read_u16(page.as_slice(), OFF_SLOTS);
     let mut live = Vec::new();
@@ -962,6 +1030,55 @@ fn bitwise_crc_forced() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_compaction_matches_cell_copies_and_corruption() {
+        for seed in 0..64usize {
+            let mut base = Page::new();
+            init_slotted(&mut base, TYPE_HEAP, 17);
+            let mut slots = Vec::new();
+            for i in 0..80usize {
+                let payload = vec![(seed + i) as u8; 1 + (seed * 17 + i * 37) % 99];
+                match insert_cell(&mut base, &payload) {
+                    Ok(slot) => slots.push(slot),
+                    Err(InsertError::Full) => break,
+                    Err(InsertError::TooBig) => unreachable!(),
+                }
+            }
+            for (i, &slot) in slots.iter().enumerate() {
+                if (i + seed).is_multiple_of(3) {
+                    delete_cell(&mut base, slot).unwrap();
+                } else if (i + seed).is_multiple_of(5) {
+                    overwrite_cell(&mut base, slot, &[0x91]).unwrap();
+                }
+            }
+            for corruption in 0..5 {
+                let mut fast = base.clone();
+                match corruption {
+                    1 => write_u16(fast.as_mut_slice(), OFF_UPPER, PAGE_SIZE as u16),
+                    2 => write_u16(fast.as_mut_slice(), OFF_SLOTS, u16::MAX),
+                    3 => write_slot(fast.as_mut_slice(), 1, (PAGE_SIZE - 1) as u16, 10),
+                    4 => write_slot(fast.as_mut_slice(), 1, 0, 1),
+                    _ => (),
+                }
+                let mut old = fast.clone();
+                let actual = compact(&mut fast);
+                let expected = compact_per_cell(&mut old);
+                assert_eq!(
+                    actual.as_ref().err().map(ToString::to_string),
+                    expected.as_ref().err().map(ToString::to_string)
+                );
+                assert_eq!(
+                    fast.as_slice(),
+                    old.as_slice(),
+                    "seed={seed} corruption={corruption}"
+                );
+                if corruption == 0 {
+                    assert!(actual.is_ok());
+                }
+            }
+        }
+    }
 
     #[test]
     fn exact_fill_rejects_one_more_byte_and_reuses_a_deleted_slot() {

@@ -130,6 +130,8 @@ impl Editor {
         if changes.is_empty() {
             return Ok(None);
         }
+        #[cfg(test)]
+        let timer = profile::Timer::new(|p| &mut p.update_request);
         let positions = {
             let live = self.snapshot.tables.get(table).ok_or_else(|| {
                 DbError::Internal(format!("updated table '{table}' is not stored"))
@@ -140,7 +142,11 @@ impl Editor {
         // stored row-id vector. Keep request validation interleaved with edits
         // so a later missing id cannot mask an earlier record/index error.
         let mut seen = HashSet::with_capacity(changes.len());
+        #[cfg(test)]
+        drop(timer);
         for (row_id, values) in changes {
+            #[cfg(test)]
+            let timer = profile::Timer::new(|p| &mut p.update_request);
             if !seen.insert(*row_id) {
                 return Err(DbError::Internal(format!(
                     "update lists row {row_id} twice in '{table}'"
@@ -151,8 +157,12 @@ impl Editor {
                     "updated row {row_id} is not stored in '{table}'"
                 )));
             };
+            #[cfg(test)]
+            drop(timer);
             self.rewrite_row(pager, table, index, *row_id, values)?;
         }
+        #[cfg(test)]
+        let _timer = profile::Timer::new(|p| &mut p.update_finish);
         self.prepared(pager)
     }
 
@@ -426,6 +436,8 @@ impl Editor {
         row_id: u64,
         values: &[Value],
     ) -> Result<(), DbError> {
+        #[cfg(test)]
+        let _rewrite = profile::Timer::new(|p| &mut p.update_rewrite);
         let link = self.snapshot.tables[name].links[index];
         let table_id = self.snapshot.tables[name].table_id;
         // Compare and retain the complete record before any edit. Nothing can
@@ -449,24 +461,34 @@ impl Editor {
         } else {
             (old.values, old.prev, old.next)
         };
+        #[cfg(test)]
+        let timer = profile::Timer::new(|p| &mut p.update_encode);
         let bytes = record::encode_record(&StoredRecord {
             row_id,
             prev,
             next,
             values: values.to_vec(),
         })?;
+        #[cfg(test)]
+        drop(timer);
         self.ensure(pager, link.page)?;
         let old_len = page::cell(&self.pages[&link.page], link.slot)?.len();
         if bytes.len() <= old_len {
+            #[cfg(test)]
+            let timer = profile::Timer::new(|p| &mut p.update_overwrite);
             page::overwrite_cell(
                 self.pages.get_mut(&link.page).expect("page"),
                 link.slot,
                 &bytes,
             )?;
             self.touch(link.page)?;
+            #[cfg(test)]
+            drop(timer);
             self.maintain_indexes(pager, table_id, row_id, Some(&old_values), Some(values))?;
             return Ok(());
         }
+        #[cfg(test)]
+        let _relocate = profile::Timer::new(|p| &mut p.update_relocate);
         self.delete_cell(pager, link)?;
         self.ensure(pager, link.page)?;
         let relocated =
@@ -1265,6 +1287,8 @@ impl Editor {
         old: Option<&[Value]>,
         new: Option<&[Value]>,
     ) -> Result<(), DbError> {
+        #[cfg(test)]
+        let _timer = profile::Timer::new(|p| &mut p.update_indexes);
         let positions: Vec<usize> = self
             .snapshot
             .indexes
