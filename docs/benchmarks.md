@@ -4406,3 +4406,113 @@ recovery checks. No speculative production change is bundled with this report.
 ```sh
 cargo test --release --locked --lib executor::tests::profile_milestone70 -- --ignored --nocapture --exact
 ```
+
+## Milestone 71 — snapshot-backed slotted-page compaction
+
+Decision: merge. M70 was verified merged as PR #66 at
+`78643d30e0cb3b7da12ea90a0d40bc3c4d8dbaec`; the worktree was clean. Its scan
+UPDATE apply phase was about 26.7 ms, motivating detailed attribution before
+selecting an optimization.
+
+### Profile and implementation
+
+New test-only timers separate snapshot cloning, request validation/lookup, record
+encoding, in-place overwrites, index maintenance, relocation, dirty-page
+preparation and compaction. Two instrumented unchanged-baseline runs preceded
+the candidate. The second recorded scan-update relocation at a pooled median
+8.642 ms; snapshot cloning was only 0.028 ms. Per-row timers materially increase
+runtime, so these figures select work, not predict production latency.
+
+Inspection found that slotted-page compaction copied every live payload into a
+separate allocated vector. The new implementation retains checked slot/offset/
+length metadata, copies the fixed 4096-byte page once to a stack array, and packs
+payloads from that stable snapshot in the exact same reverse-slot order.
+Metadata remains vector-backed: this is not allocation-free compaction. It
+removes per-payload allocations while using 4 KiB of bounded stack scratch.
+
+All slot-entry checks still complete before mutation. Packing bounds checks,
+slot-directory writes, header updates and untouched bytes follow the original
+order. A test-only guard retains the old per-cell-copy implementation. No page
+or WAL format, checksum policy, synchronization, recovery, request/error order
+or index-validation rules change. The rejected borrowed-record experiment is
+not restored: rewrite_row still owns its decoded old record as before.
+
+### Correctness and validation
+
+A new differential test uses 64 fragmented-page fixtures with varied payload
+sizes, deletion holes and shortened cells, each tested intact and under four
+slot/header corruptions. All 320 cases compare exact errors and the entire page
+image, including any partial mutation on error. Update integration tests and
+benchmarks compare results, affected counts, database bytes, row IDs/counters,
+reopened table rows and both index postings against the independent model.
+Checksums and an empty WAL are verified outside timing.
+
+Formatting, strict all-target Clippy, locked all-target build and full tests
+passed: **660 passed, 0 failed, 68 ignored**, including the doctest. Existing
+storage corruption, crash/recovery and commit-failure tests run on the candidate.
+The final diagnostic flag is test-only; strict all-target Clippy was rerun after
+adding it. Final-head CI reruns the complete suite.
+
+### Paired measurements
+
+Apple M5, rustc 1.100.0, release-test build. The update-index workload changes
+one row's name; update-scan changes names where active=TRUE. Both retain indexed
+keys. Each pass covers 1k/10k/100k input rows, five alternating fresh-copy pairs
+per workload, warming with COUNT before the first mutation. Candidate and
+reference use identical clocks/recording settings. Two durable recording-off
+passes, one durable recorded pass and two sync-suspended diagnostic passes
+contain 300 timed statements; the two earlier baselines add 120. Builds/tests
+do not overlap timing. Baseline labels both ran unchanged compaction.
+
+Durable wall medians in milliseconds, snapshot / per-cell copies:
+
+| Input rows | Workload | Pass 1 | Pass 2 |
+| ---: | --- | ---: | ---: |
+| 1000 | update-index | 12.207 / 11.570 | 13.128 / 12.137 |
+| 1000 | update-scan | 11.899 / 13.181 | 12.154 / 13.159 |
+| 10000 | update-index | 13.470 / 13.780 | 13.138 / 13.412 |
+| 10000 | update-scan | 22.963 / 25.142 | 22.116 / 25.347 |
+| 100000 | update-index | 15.623 / 15.675 | 14.777 / 14.667 |
+| 100000 | update-scan | 54.401 / 57.731 | 54.569 / 57.166 |
+
+Scan updates improve 7.6–9.7% at 1k inputs, 8.7–12.7% at 10k, and 4.5–5.8% at
+100k. Small indexed updates are mixed, including 5.5–8.2% slower medians at 1k;
+this is not a universal speedup. No attribution of all those differences to
+sync noise is claimed. Three sizes and five samples do not establish tail
+latency, cold-cache behavior, every update shape or sparse-page performance.
+
+At 100k inputs, recorded compaction falls from 3.644 to 1.245 ms and relocation
+from 8.630 to 6.208 ms. Total rewrite falls from 28.209 to 25.605 ms. Encoding,
+overwrite, index maintenance and finishing remain similar. Compaction is nested
+inside relocation, which is inside rewrite/apply; do not sum these timers.
+Recorded wall is 67.920 / 70.031 ms, versus the recording-off table above.
+
+The diagnostic RUSTDB_SUSPEND_SYNC=1 uses the existing test-only switch to skip
+commit WAL and database syncs. It does not remove all filesystem I/O or the
+WAL-clearing sync and is neither a pure CPU benchmark nor a durability result.
+Its 100k scan medians are 45.805 / 47.981 ms and 43.667 / 46.567 ms (4.5–6.2%
+faster). Point-update diagnostics remain mixed, including a slower 1k sample
+median; no zero-overhead fallback claim is made. Production cannot enable the
+switch, and all headline gains use normal durable commits.
+
+Full database images match within every candidate/reference pair. The recorded
+100k scan writes 6,309,996 WAL bytes in 1,539 frames in both arms; indexed update
+writes 12,396 bytes in three frames. No recovery guarantees were traded for the
+speedup. Raw baseline, final and diagnostic samples and ranges are archived.
+
+The repeatable durable scan benefit, compaction-phase reduction and exact
+byte/error equivalence justify this narrow change. The remaining relocation
+cost is not assumed to be another compaction opportunity.
+
+```sh
+cargo test --locked --lib snapshot_compaction_matches_cell_copies_and_corruption
+cargo test --locked --lib milestone71_updates_match_per_cell_compaction
+cargo test --release --locked --lib executor::tests::profile_milestone71 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::profile_milestone71 -- --ignored --nocapture --exact
+# Diagnostic only; not durable:
+RUSTDB_SUSPEND_SYNC=1 cargo test --release --locked --lib executor::tests::profile_milestone71 -- --ignored --nocapture --exact
+```
+
+Next: use the new breakdown to examine record encoding and remaining relocation
+work, with growing/shrinking/no-op and indexed-key-change controls before
+selecting another optimization. Preserve all record validation and error order.

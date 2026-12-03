@@ -70,6 +70,22 @@ pub(crate) struct Profile {
     #[cfg(test)]
     pub group_publish: Duration,
     #[cfg(test)]
+    pub update_request: Duration,
+    #[cfg(test)]
+    pub update_encode: Duration,
+    #[cfg(test)]
+    pub update_overwrite: Duration,
+    #[cfg(test)]
+    pub update_indexes: Duration,
+    #[cfg(test)]
+    pub update_finish: Duration,
+    #[cfg(test)]
+    pub update_compact: Duration,
+    #[cfg(test)]
+    pub update_relocate: Duration,
+    #[cfg(test)]
+    pub update_rewrite: Duration,
+    #[cfg(test)]
     pub group_collect: Duration,
     #[cfg(test)]
     pub group_materialize: Duration,
@@ -276,6 +292,14 @@ thread_local! {
         group_prepare: Duration::ZERO,
         group_update: Duration::ZERO,
         group_publish: Duration::ZERO,
+        update_request: Duration::ZERO,
+        update_encode: Duration::ZERO,
+        update_overwrite: Duration::ZERO,
+        update_indexes: Duration::ZERO,
+        update_finish: Duration::ZERO,
+        update_compact: Duration::ZERO,
+        update_relocate: Duration::ZERO,
+        update_rewrite: Duration::ZERO,
         group_collect: Duration::ZERO,
         group_materialize: Duration::ZERO,
         result_sort: Duration::ZERO,

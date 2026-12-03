@@ -422,7 +422,12 @@ impl Store {
         let base_commit = self.state.commit_id;
         let nonce = self.state.nonce;
         let apply_mark = profile::start();
-        let prepared = Editor::new(self.state.clone())
+        let snapshot = {
+            #[cfg(test)]
+            let _timer = profile::Timer::new(|p| &mut p.snapshot_clone);
+            self.state.clone()
+        };
+        let prepared = Editor::new(snapshot)
             .rewrite_changes(&mut self.pager, table, changes)
             .map_err(StepError::BeforeCommit)?;
         profile::add_apply(apply_mark);
