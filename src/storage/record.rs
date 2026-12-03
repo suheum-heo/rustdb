@@ -58,6 +58,29 @@ pub(crate) fn encoded_record_len(values: &[Value]) -> Result<usize, DbError> {
 }
 
 pub(crate) fn encode_record(record: &StoredRecord) -> Result<Vec<u8>, DbError> {
+    encode_record_parts(record.row_id, record.prev, record.next, &record.values)
+}
+
+pub(crate) fn encode_record_parts(
+    row_id: u64,
+    prev: Link,
+    next: Link,
+    values: &[Value],
+) -> Result<Vec<u8>, DbError> {
+    ensure_record_fits(values)?;
+    let mut bytes = Vec::with_capacity(encoded_record_len(values)?);
+    bytes.extend(row_id.to_le_bytes());
+    push_link(&mut bytes, prev);
+    push_link(&mut bytes, next);
+    bytes.extend(u16_len(values)?);
+    for value in values {
+        encode_value(&mut bytes, value)?;
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+fn encode_record_owned_reference(record: &StoredRecord) -> Result<Vec<u8>, DbError> {
     ensure_record_fits(&record.values)?;
     let mut bytes = Vec::with_capacity(encoded_record_len(&record.values)?);
     bytes.extend(record.row_id.to_le_bytes());
@@ -443,6 +466,67 @@ pub(crate) fn decode_index(bytes: &[u8]) -> Result<IndexCatalog, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_record_parts_match_original_bytes_and_errors() {
+        let values = [
+            Value::Null,
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Text(String::new()),
+            Value::Text("héllo\0世界".repeat(20)),
+            Value::Boolean(false),
+            Value::Boolean(true),
+        ];
+        for start in 0..=values.len() {
+            for end in start..=values.len() {
+                for (row_id, prev, next) in [
+                    (0, NULL_LINK, NULL_LINK),
+                    (
+                        u64::MAX,
+                        Link {
+                            page: u32::MAX,
+                            slot: u16::MAX,
+                        },
+                        Link { page: 17, slot: 3 },
+                    ),
+                ] {
+                    let record = StoredRecord {
+                        row_id,
+                        prev,
+                        next,
+                        values: values[start..end].to_vec(),
+                    };
+                    assert_eq!(
+                        encode_record_parts(row_id, prev, next, &record.values).unwrap(),
+                        encode_record_owned_reference(&record).unwrap()
+                    );
+                }
+            }
+        }
+        for values in [
+            vec![Value::Text("x".repeat(MAX_RECORD_LEN))],
+            vec![Value::Null; 65536],
+            vec![Value::ratio(1, 2)],
+            vec![Value::Text("x".repeat(MAX_RECORD_LEN - RECORD_PREFIX - 5))],
+            vec![Value::Text("x".repeat(MAX_RECORD_LEN - RECORD_PREFIX - 4))],
+        ] {
+            let record = StoredRecord {
+                row_id: 7,
+                prev: NULL_LINK,
+                next: NULL_LINK,
+                values,
+            };
+            let actual =
+                encode_record_parts(record.row_id, record.prev, record.next, &record.values);
+            let expected = encode_record_owned_reference(&record);
+            assert_eq!(
+                actual.as_ref().err().map(ToString::to_string),
+                expected.as_ref().err().map(ToString::to_string)
+            );
+            assert_eq!(actual.ok(), expected.ok());
+        }
+    }
 
     #[test]
     fn round_trips_null_and_scalar_values() {

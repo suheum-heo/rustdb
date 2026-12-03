@@ -4516,3 +4516,125 @@ RUSTDB_SUSPEND_SYNC=1 cargo test --release --locked --lib executor::tests::profi
 Next: use the new breakdown to examine record encoding and remaining relocation
 work, with growing/shrinking/no-op and indexed-key-change controls before
 selecting another optimization. Preserve all record validation and error order.
+
+## Milestone 72 — encode updated records from borrowed values
+
+Decision: merge the narrow encoder change. M71 was verified merged as PR #67
+at `95b7f51ab1c56315fb168743d3cf5fa7f9dbf653`; local worktree was clean.
+Its remaining encoding interval included cloning the new row into a temporary
+StoredRecord solely to call the encoder.
+
+### Change and correctness
+
+Add an internal encode_record_parts function taking row id, links and a borrowed
+value slice. The original encode_record API delegates to the same codec. Only
+rewrite_row switches from constructing an owned temporary to passing its new
+values directly. Record-fit checks, length computation, value-count validation,
+field order, tags, endianness and error order remain unchanged. The encoded byte
+vector is still owned. Old stored record bytes are still copied and fully
+decoded before editing: this does not revive the rejected borrowed-read path.
+
+This removes a temporary value-vector allocation and cloned text payloads per
+changed row. It does not remove old-record decoding, encoded-output allocation,
+page validation or index checks. No page/WAL formats, checksum rules, recovery,
+synchronization or commit ordering change; no rejected experiment is restored.
+
+A test-only reference preserves the original codec body. Tests compare exact
+bytes across NULL, signed integer extremes, empty/Unicode/NUL text, booleans,
+row-id/link extremes and value slices. They also compare exact errors for record
+size/count overflow, unsupported ratios and boundary-sized text. Existing codec,
+update error/rollback and recovery tests remain in the suite.
+
+### Expanded integration coverage
+
+The six workload shapes are:
+
+- update-index: change one indexed-ID-selected row's name to 'edited'.
+- update-scan: change every active row's name to 'edited'.
+- update-grow: active rows with id <= 2000 get a longer relocation-test name.
+- update-shrink: the same bounded rows get empty names.
+- update-noop: those rows assign name to itself and must write no WAL/database bytes.
+- update-key: those rows set indexed bucket to 10, including NULL-to-key changes.
+
+The bounded controls affect up to 1,000 rows, not half of every table size.
+Independent models check affected counts, full rows, row IDs/counters, reopened
+tables and both indexes. Candidate/reference database bytes must match exactly;
+checksums and empty WAL after completion are verified. Formatting, strict
+all-target Clippy, locked all-target build and full locked tests passed:
+**662 passed, 0 failed, 69 ignored**, including the doctest. All five release
+benchmark runs passed. The initially attempted arithmetic expression in the
+indexed-key benchmark was unsupported SQL and was corrected before final
+validation; it was not a production failure.
+
+### Measurements
+
+Apple M5, rustc 1.100.0, release-test build. Two durable recording-off runs, one
+durable recorded run and two explicitly non-durable diagnostics each cover
+six workloads at 1k/10k/100k inputs, five alternating fresh-copy pairs, warmed
+with COUNT before the first mutation: **900 timed statements**. Builds/tests do
+not overlap timing. A scoped test guard restores the temporary owned clone;
+both arms use the same final codec core. The independent original-codec test
+checks that this refactoring preserves bytes/errors.
+
+Durable wall medians in milliseconds, borrowed / cloned values:
+
+| Input rows | Workload | Pass 1 | Pass 2 |
+| ---: | --- | ---: | ---: |
+| 1000 | update-index | 10.949 / 11.346 | 11.754 / 13.258 |
+| 1000 | update-scan | 13.319 / 13.115 | 12.645 / 11.888 |
+| 1000 | update-grow | 16.771 / 17.484 | 16.988 / 16.559 |
+| 1000 | update-shrink | 13.619 / 12.961 | 13.419 / 14.017 |
+| 1000 | update-noop | 0.294 / 0.294 | 0.266 / 0.276 |
+| 1000 | update-key | 15.490 / 15.614 | 15.121 / 15.559 |
+| 10000 | update-index | 12.067 / 12.878 | 14.110 / 13.331 |
+| 10000 | update-scan | 22.151 / 21.840 | 23.831 / 22.454 |
+| 10000 | update-grow | 18.116 / 17.398 | 18.134 / 17.895 |
+| 10000 | update-shrink | 13.605 / 14.423 | 14.521 / 13.442 |
+| 10000 | update-noop | 0.561 / 0.544 | 0.560 / 0.540 |
+| 10000 | update-key | 17.255 / 16.498 | 17.277 / 17.201 |
+| 100000 | update-index | 13.960 / 14.383 | 14.000 / 14.389 |
+| 100000 | update-scan | 54.333 / 56.095 | 54.324 / 55.391 |
+| 100000 | update-grow | 19.602 / 20.556 | 19.437 / 19.218 |
+| 100000 | update-shrink | 16.641 / 16.352 | 16.625 / 16.707 |
+| 100000 | update-noop | 2.524 / 2.498 | 2.514 / 2.407 |
+| 100000 | update-key | 22.666 / 22.397 | 21.290 / 22.229 |
+
+At 100k inputs, scan updates improve 3.1% and 1.9%. Smaller workloads are mixed,
+including scan regressions of 1.4–6.4% at 1k/10k, and some growing/shrinking/key
+controls regress as well. No-op controls also vary despite bypassing encoding;
+that illustrates variability without proving the cause of every difference.
+There is no universal speedup or zero-overhead claim. The benefit scales with
+changed-row encoding work and is modest in durable wall time.
+
+The recorded 100k scan encoding interval falls from 3.579 to 1.980 ms (44.7%).
+Rewrite falls from 26.274 to 24.726 ms; relocation is 6.354 / 6.377 ms and
+compaction 1.249 / 1.253 ms (borrowed / cloned). Other page/update work is similar.
+Recorded wall is 66.275 / 67.498 ms. Timers are nested, and per-row recording
+adds overhead; do not sum medians or use recorded wall as production latency.
+
+The test-only RUSTDB_SUSPEND_SYNC=1 diagnostics skip commit WAL/database syncs,
+but still include filesystem writes and WAL-clearing sync. They are not pure
+CPU measurements or durability results. Their 100k scan medians are 42.547 /
+44.170 ms and 43.488 / 45.336 ms (3.7–4.1% faster). Smaller diagnostic controls
+remain mixed. Production cannot enable this switch; headline gains use normal
+durable commits. Five samples per arm do not establish cold-cache, tail or
+concurrent-workload performance. All samples and ranges are archived.
+
+Both recorded 100k scan arms write 6,309,996 WAL bytes in 1,539 frames; no-op
+writes zero. Full database images and reopened results/indexes match for every
+pair. The original-codec proof, removed transient allocations and repeatable
+large-update/encoding gains justify the narrow change despite limited gains
+and variability in the controls.
+
+```sh
+cargo test --locked --lib borrowed_record_parts_match_original_bytes_and_errors
+cargo test --locked --lib milestone72_updates_match_cloned_values
+cargo test --release --locked --lib executor::tests::profile_milestone72 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::profile_milestone72 -- --ignored --nocapture --exact
+# Diagnostic only; not durable:
+RUSTDB_SUSPEND_SYNC=1 cargo test --release --locked --lib executor::tests::profile_milestone72 -- --ignored --nocapture --exact
+```
+
+Next: investigate the remaining relocation and per-row bookkeeping costs using
+the expanded controls. Do not remove stored-record validation or generalize
+this result into a durability or small-update performance claim.
