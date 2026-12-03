@@ -67,6 +67,40 @@ pub(crate) struct Prepared {
     pub page_count: u32,
 }
 
+#[cfg(test)]
+thread_local! { static CLONE_UPDATE_VALUES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+pub(crate) struct ForceCloneUpdateValues(bool);
+#[cfg(test)]
+impl ForceCloneUpdateValues {
+    pub(crate) fn new() -> Self {
+        Self(CLONE_UPDATE_VALUES.with(|flag| flag.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for ForceCloneUpdateValues {
+    fn drop(&mut self) {
+        CLONE_UPDATE_VALUES.with(|flag| flag.set(self.0));
+    }
+}
+fn encode_update(
+    row_id: u64,
+    prev: Link,
+    next: Link,
+    values: &[Value],
+) -> Result<Vec<u8>, DbError> {
+    #[cfg(test)]
+    if CLONE_UPDATE_VALUES.with(std::cell::Cell::get) {
+        return record::encode_record(&StoredRecord {
+            row_id,
+            prev,
+            next,
+            values: values.to_vec(),
+        });
+    }
+    record::encode_record_parts(row_id, prev, next, values)
+}
+
 pub(crate) struct Editor {
     snapshot: Snapshot,
     pages: HashMap<u32, Page>,
@@ -463,12 +497,7 @@ impl Editor {
         };
         #[cfg(test)]
         let timer = profile::Timer::new(|p| &mut p.update_encode);
-        let bytes = record::encode_record(&StoredRecord {
-            row_id,
-            prev,
-            next,
-            values: values.to_vec(),
-        })?;
+        let bytes = encode_update(row_id, prev, next, values)?;
         #[cfg(test)]
         drop(timer);
         self.ensure(pager, link.page)?;
