@@ -101,6 +101,23 @@ fn encode_update(
     record::encode_record_parts(row_id, prev, next, values)
 }
 
+#[cfg(test)]
+thread_local! { static COLLECT_INDEX_POSITIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+pub(crate) struct ForceCollectIndexPositions(bool);
+#[cfg(test)]
+impl ForceCollectIndexPositions {
+    pub(crate) fn new() -> Self {
+        Self(COLLECT_INDEX_POSITIONS.with(|flag| flag.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for ForceCollectIndexPositions {
+    fn drop(&mut self) {
+        COLLECT_INDEX_POSITIONS.with(|flag| flag.set(self.0));
+    }
+}
+
 pub(crate) struct Editor {
     snapshot: Snapshot,
     pages: HashMap<u32, Page>,
@@ -1318,6 +1335,48 @@ impl Editor {
     ) -> Result<(), DbError> {
         #[cfg(test)]
         let _timer = profile::Timer::new(|p| &mut p.update_indexes);
+        #[cfg(test)]
+        if COLLECT_INDEX_POSITIONS.with(std::cell::Cell::get) {
+            return self.maintain_indexes_collected(pager, table_id, row_id, old, new);
+        }
+        // mutate_index updates roots/catalog cells but never changes the index
+        // list, table IDs or ordinals. Preserve the original visitation order.
+        for position in 0..self.snapshot.indexes.len() {
+            if self.snapshot.indexes[position].table_id != table_id {
+                continue;
+            }
+            let ordinal = self.snapshot.indexes[position].column_ordinal;
+            let old_key = old
+                .map(|values| integer_at(values, ordinal))
+                .transpose()?
+                .flatten();
+            let new_key = new
+                .map(|values| integer_at(values, ordinal))
+                .transpose()?
+                .flatten();
+            if old_key == new_key {
+                continue;
+            }
+            profile::note_index_updated();
+            if let Some(key) = old_key {
+                self.mutate_index(pager, position, IndexChange::Delete(key, row_id))?;
+            }
+            if let Some(key) = new_key {
+                self.mutate_index(pager, position, IndexChange::Insert(key, row_id))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn maintain_indexes_collected(
+        &mut self,
+        pager: &mut Pager,
+        table_id: u32,
+        row_id: u64,
+        old: Option<&[Value]>,
+        new: Option<&[Value]>,
+    ) -> Result<(), DbError> {
         let positions: Vec<usize> = self
             .snapshot
             .indexes
