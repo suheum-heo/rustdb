@@ -4816,3 +4816,88 @@ The direct occupied-page proof, byte/recovery equivalence and repeatable durable
 scan-update improvement justify this narrow change. Next: investigate placement
 and link-repair work with the new measurements, retaining all stored-record
 validation and measuring cross-page growth separately from same-page growth.
+## Milestone 75 — insertion-local slot scan reuse (not adopted)
+
+Decision: retain the M74 production implementation. The experiment is preserved
+on `feat/milestone-75`, commit `85a2002222b3a5b646b0145ebf802f3613c16b62`.
+This milestone merges only the findings. Baseline is M74 merge
+`94003e41c273e88a3e49f5b88ea8df7ff3b211f7`.
+
+M74's recorded large-update placement cost was about 1.8 ms and link repair
+about 1.3 ms. Inspection found that insertion finds the lowest free slot in
+both capacity checks and again when choosing the destination slot. The candidate
+reuses the first result within the call and refreshes it after compaction.
+It retains payload limits, capacity arithmetic, compaction, error ordering and
+all page writes. The original insertion body is retained behind a test-only
+reference switch. This is local reuse inside insertion, not a persistent cache
+or any of the rejected validation/borrowed-record experiments.
+
+Local validation of the preserved experiment passed formatting, strict Clippy,
+all-target locked build and **667 tests, zero failures, 71 ignored**, including
+the doctest. A page-level differential test covers 64 fragmented layouts,
+six normal/corrupt variants and six payload lengths (2,304 cases), comparing
+return values and complete post-operation page bytes. Payloads include zero,
+maximum and oversized lengths; corruption covers upper/lower bounds, excessive
+slot count and invalid entries. Separate tests compare original/candidate WAL
+and database bytes, errors, reopened rows and indexes before log sync, after
+log sync and during checkpoint. These injected failures are not power-loss tests.
+
+Three release passes cover six update shapes at 1k/10k/100k inputs, five
+alternating-order pairs per shape/size: 540 timed statements. Fresh copies,
+independent expected data/counts, row IDs/next ID, full database bytes, reopened
+indexes, checksums and empty final WAL are checked. Both headline passes disable
+phase recording for both arms; the third records phases. All commits retain
+normal synchronization. No-op updates preserve the input file.
+
+Durable wall medians, candidate / original in milliseconds:
+
+| Input rows | Workload | Pass 1 | Pass 2 |
+| ---: | --- | ---: | ---: |
+| 1000 | update-index | 11.430 / 11.397 | 13.738 / 13.079 |
+| 1000 | update-scan | 11.546 / 13.046 | 13.208 / 12.902 |
+| 1000 | update-grow | 16.058 / 14.452 | 16.923 / 16.660 |
+| 1000 | update-shrink | 11.113 / 10.780 | 14.137 / 13.055 |
+| 1000 | update-noop | 0.325 / 0.323 | 0.264 / 0.309 |
+| 1000 | update-key | 13.308 / 13.374 | 15.160 / 17.018 |
+| 10000 | update-index | 11.902 / 11.217 | 12.388 / 14.099 |
+| 10000 | update-scan | 17.930 / 17.851 | 20.565 / 19.250 |
+| 10000 | update-grow | 16.407 / 15.950 | 18.281 / 18.781 |
+| 10000 | update-shrink | 11.997 / 12.601 | 12.908 / 13.522 |
+| 10000 | update-noop | 0.568 / 0.586 | 0.569 / 0.572 |
+| 10000 | update-key | 15.501 / 14.556 | 16.956 / 17.062 |
+| 100000 | update-index | 13.025 / 13.565 | 13.586 / 14.270 |
+| 100000 | update-scan | 53.272 / 54.195 | 65.444 / 58.822 |
+| 100000 | update-grow | 17.903 / 19.002 | 18.480 / 18.219 |
+| 100000 | update-shrink | 15.325 / 15.188 | 15.509 / 14.362 |
+| 100000 | update-noop | 2.695 / 2.673 | 2.450 / 2.417 |
+| 100000 | update-key | 20.573 / 21.873 | 18.652 / 19.077 |
+
+The 100k scan update improves 1.7% in pass 1 but regresses 11.3% in pass 2.
+The 10k scan regresses 0.4% and 6.8%. Other controls are mixed, with sizable
+variation even for no-op/shrink operations that bypass relocation. This does
+not prove that every regression comes from slot reuse, but it does not support
+shipping a performance optimization either. No speedup is claimed.
+
+In the recorded 100k scan, placement is 1.695 / 1.780 ms and link repair is
+1.216 / 1.223 ms (candidate / original). Relocation is 4.043 / 4.132 ms;
+recorded wall is 68.206 / 69.201 ms. Both arms have 4,489 identical-location
+and 56 changed-location growth rewrites. The approximately 0.086 ms placement
+reduction is too small to resolve the inconsistent durable results. Timers
+are nested and add overhead; do not sum medians or interpret recorded wall
+as production latency. All raw samples/ranges are archived. Five pairs per
+workload do not establish tail, cold-cache or concurrent performance.
+
+Reproduce on the preserved experiment branch:
+
+```sh
+cargo test --locked --lib insertion_scan_reuse_matches_original_pages_and_errors
+cargo test --locked --lib milestone75_updates_match_repeated_slot_scan
+cargo test --locked --lib milestone75_slot_scan_preserves_wal_and_recovery
+cargo test --release --locked --lib executor::tests::profile_milestone75 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::profile_milestone75 -- --ignored --nocapture --exact
+```
+
+Production code, storage formats and recovery remain M74. Next: broaden the
+profile to insert-heavy and cross-page growth workloads before spending more
+work on the small same-page placement interval. Do not adopt this experiment
+without new end-to-end evidence; preserve all validation checks.
