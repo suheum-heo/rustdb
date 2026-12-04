@@ -101,6 +101,33 @@ fn encode_update(
     record::encode_record_parts(row_id, prev, next, values)
 }
 
+#[cfg(test)]
+thread_local! { static FORCE_RELOCATION_FREE_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+pub(crate) struct ForceRelocationFreeScan(bool);
+#[cfg(test)]
+impl ForceRelocationFreeScan {
+    pub(crate) fn new() -> Self {
+        Self(FORCE_RELOCATION_FREE_SCAN.with(|flag| flag.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for ForceRelocationFreeScan {
+    fn drop(&mut self) {
+        FORCE_RELOCATION_FREE_SCAN.with(|flag| flag.set(self.0));
+    }
+}
+fn relocation_free_scan_forced() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_RELOCATION_FREE_SCAN.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 pub(crate) struct Editor {
     snapshot: Snapshot,
     pages: HashMap<u32, Page>,
@@ -518,7 +545,13 @@ impl Editor {
         }
         #[cfg(test)]
         let _relocate = profile::Timer::new(|p| &mut p.update_relocate);
+        #[cfg(test)]
+        let timer = profile::Timer::new(|p| &mut p.relocate_delete);
         self.delete_cell(pager, link)?;
+        #[cfg(test)]
+        drop(timer);
+        #[cfg(test)]
+        let timer = profile::Timer::new(|p| &mut p.relocate_place);
         self.ensure(pager, link.page)?;
         let relocated =
             match page::insert_cell(self.pages.get_mut(&link.page).expect("page"), &bytes) {
@@ -544,6 +577,12 @@ impl Editor {
                     )));
                 }
             };
+        #[cfg(test)]
+        drop(timer);
+        #[cfg(test)]
+        profile::note_relocation(relocated == link);
+        #[cfg(test)]
+        let timer = profile::Timer::new(|p| &mut p.relocate_links);
         self.snapshot.tables.get_mut(name).expect("table").links[index] = relocated;
         if prev != NULL_LINK {
             self.ensure(pager, prev.page)?;
@@ -579,7 +618,17 @@ impl Editor {
                 live.head,
             )?;
         }
-        self.maybe_free_heap(link.page)?;
+        #[cfg(test)]
+        drop(timer);
+        #[cfg(test)]
+        let timer = profile::Timer::new(|p| &mut p.relocate_free);
+        // The installed replacement link proves the original page is occupied.
+        // A move to another page still requires the full empty-page check.
+        if relocated.page != link.page || relocation_free_scan_forced() {
+            self.maybe_free_heap(link.page)?;
+        }
+        #[cfg(test)]
+        drop(timer);
         self.maintain_indexes(pager, table_id, row_id, Some(&old_values), Some(values))?;
         Ok(())
     }
