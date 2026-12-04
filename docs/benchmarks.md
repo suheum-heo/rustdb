@@ -4638,3 +4638,87 @@ RUSTDB_SUSPEND_SYNC=1 cargo test --release --locked --lib executor::tests::profi
 Next: investigate the remaining relocation and per-row bookkeeping costs using
 the expanded controls. Do not remove stored-record validation or generalize
 this result into a durability or small-update performance claim.
+## Milestone 73 — direct index traversal experiment (not adopted)
+
+Decision: retain the M72 production implementation. Removing the temporary list
+of matching index positions reduces recorded bookkeeping, but these measurements
+do not establish a repeatable durable end-to-end benefit. This milestone merges
+only this report; the experiment and its harness are preserved on
+`feat/milestone-73`, commit `ae77225833ef9b5e7f73f532a75949acd271f954`.
+Baseline: M72 merge `2a802b591a023b11b3c50afc90a72e74c6f5fb3f`.
+
+The candidate walks the existing index array directly, filtering by table ID,
+instead of collecting positions into a fresh vector for each row. Inspection of
+`mutate_index` and `rewrite_index_cell` confirms they update roots and catalog
+cells without changing array membership, ordering, table IDs, or ordinals.
+The original visitation, old/new key checks, delete-before-insert order and error
+propagation are retained. This affects inserts, updates and individual deletes;
+the focused performance evidence here is for updates only. No storage format,
+WAL encoding, synchronization, or recovery change is proposed.
+
+Validation on the preserved experiment: formatting, strict all-target Clippy,
+locked all-target build, and locked tests passed: **663 passed, 0 failed,
+70 ignored**, including the doctest. Five release passes each cover six update
+shapes, three input sizes, five alternating-order pairs: 900 timed statements.
+Each pair checks full database byte equality, statement counts, independent row
+values and IDs, next row ID, reopened index postings, page checksums and empty
+post-commit WAL. No-op updates leave the file unchanged. Fixtures include two
+user indexes and an unrelated table index. The benchmark restores the original
+collected-position path through a test-only thread-local guard.
+
+Normal durable wall medians, candidate / original in milliseconds:
+
+| Input rows | Workload | Pass 1 | Pass 2 |
+| ---: | --- | ---: | ---: |
+| 1000 | update-index | 11.919 / 11.843 | 13.239 / 12.830 |
+| 1000 | update-scan | 12.670 / 13.110 | 14.153 / 14.158 |
+| 1000 | update-grow | 14.982 / 13.749 | 15.371 / 16.617 |
+| 1000 | update-shrink | 13.235 / 12.533 | 11.763 / 11.882 |
+| 1000 | update-noop | 0.296 / 0.301 | 0.285 / 0.295 |
+| 1000 | update-key | 14.376 / 14.296 | 15.653 / 14.318 |
+| 10000 | update-index | 12.846 / 13.097 | 12.394 / 12.053 |
+| 10000 | update-scan | 21.148 / 21.432 | 22.249 / 21.486 |
+| 10000 | update-grow | 16.793 / 17.368 | 17.035 / 17.430 |
+| 10000 | update-shrink | 13.583 / 12.706 | 12.588 / 14.492 |
+| 10000 | update-noop | 0.585 / 0.579 | 0.556 / 0.535 |
+| 10000 | update-key | 16.116 / 15.689 | 15.003 / 15.146 |
+| 100000 | update-index | 13.479 / 13.662 | 13.849 / 14.995 |
+| 100000 | update-scan | 52.955 / 52.392 | 52.628 / 53.403 |
+| 100000 | update-grow | 18.060 / 18.440 | 18.808 / 19.000 |
+| 100000 | update-shrink | 16.291 / 16.292 | 15.823 / 15.098 |
+| 100000 | update-noop | 2.473 / 2.434 | 2.510 / 2.539 |
+| 100000 | update-key | 19.226 / 18.988 | 20.136 / 20.512 |
+
+The 100k scan update is 1.1% slower in pass 1 and 1.5% faster in pass 2.
+Smaller controls are mixed, including differences on no-op operations that
+bypass this work. These samples do not prove that every regression is caused
+by the change, nor do they establish a reliable gain.
+
+With phase recording enabled, 100k scan index bookkeeping falls from 1.693 to
+1.121 ms (33.8%); wall medians are 65.660 / 66.291 ms. Relocation remains
+6.065 / 6.417 ms and compaction 1.267 / 1.262 ms. Nested timers and per-row
+clock overhead mean these are diagnostic intervals, not additive costs or
+production latency estimates.
+
+Two test-only `RUSTDB_SUSPEND_SYNC=1` diagnostic passes produce 100k scan medians
+43.815 / 44.039 ms and 42.190 / 42.226 ms (0.5% and 0.1% gains). This switch
+skips commit WAL/database synchronization but retains filesystem writes and
+WAL-clearing synchronization. These are neither durable nor pure CPU results;
+production cannot enable the switch. Other diagnostic controls remain mixed.
+Five samples per arm do not establish tail, concurrent or cold-cache behavior.
+Raw samples and ranges are retained with the milestone evidence.
+
+Reproduce on the preserved experiment branch:
+
+```sh
+cargo test --locked --lib milestone73_updates_match_collected_positions
+cargo test --release --locked --lib executor::tests::profile_milestone73 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::profile_milestone73 -- --ignored --nocapture --exact
+# Diagnostic only; not durable:
+RUSTDB_SUSPEND_SYNC=1 cargo test --release --locked --lib executor::tests::profile_milestone73 -- --ignored --nocapture --exact
+```
+
+Next: profile relocation's page search, payload movement, and link maintenance
+separately before selecting another optimization. Preserve stored-record
+validation and page/WAL formats. Do not revive rejected storage experiments
+or generalize the bookkeeping interval reduction into a production speedup.
