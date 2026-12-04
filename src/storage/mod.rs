@@ -31,7 +31,7 @@ pub(crate) use btree::ForcePriorPlan;
 #[cfg(test)]
 pub(crate) use edit::{
     ForceCloneUpdateValues, ForceDoomedHeapPatches, ForceFreeListSort, ForcePerRowUnlink,
-    ForceRepeatedUpdateDecode, ForceRowMap,
+    ForceRelocationFreeScan, ForceRepeatedUpdateDecode, ForceRowMap,
 };
 #[cfg(test)]
 pub(crate) use page::{

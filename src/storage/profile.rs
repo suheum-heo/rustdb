@@ -84,6 +84,18 @@ pub(crate) struct Profile {
     #[cfg(test)]
     pub update_relocate: Duration,
     #[cfg(test)]
+    pub relocate_delete: Duration,
+    #[cfg(test)]
+    pub relocate_place: Duration,
+    #[cfg(test)]
+    pub relocate_links: Duration,
+    #[cfg(test)]
+    pub relocate_free: Duration,
+    #[cfg(test)]
+    pub relocate_same: u64,
+    #[cfg(test)]
+    pub relocate_moved: u64,
+    #[cfg(test)]
     pub update_rewrite: Duration,
     #[cfg(test)]
     pub group_collect: Duration,
@@ -299,6 +311,12 @@ thread_local! {
         update_finish: Duration::ZERO,
         update_compact: Duration::ZERO,
         update_relocate: Duration::ZERO,
+        relocate_delete: Duration::ZERO,
+        relocate_place: Duration::ZERO,
+        relocate_links: Duration::ZERO,
+        relocate_free: Duration::ZERO,
+        relocate_same: 0,
+        relocate_moved: 0,
         update_rewrite: Duration::ZERO,
         group_collect: Duration::ZERO,
         group_materialize: Duration::ZERO,
@@ -835,6 +853,15 @@ impl<T> Drop for ProfiledDrop<T> {
 pub(crate) fn note_full_image_validation(rows: usize) {
     note_u64(|p| &mut p.full_image_validations, 1);
     note_u64(|p| &mut p.full_image_rows, rows as u64);
+}
+
+#[cfg(test)]
+pub(crate) fn note_relocation(same: bool) {
+    if same {
+        note_u64(|p| &mut p.relocate_same, 1);
+    } else {
+        note_u64(|p| &mut p.relocate_moved, 1);
+    }
 }
 
 #[cfg(test)]

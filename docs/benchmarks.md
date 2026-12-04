@@ -4722,3 +4722,97 @@ Next: profile relocation's page search, payload movement, and link maintenance
 separately before selecting another optimization. Preserve stored-record
 validation and page/WAL formats. Do not revive rejected storage experiments
 or generalize the bookkeeping interval reduction into a production speedup.
+## Milestone 74 — avoid empty-page scans after same-page growth
+
+Starting from M73 merge `9be0913d632e66d4925c2b039cc253cba02d0eda`,
+profile relocation before choosing an optimization. The M73 direct index traversal
+experiment remains unmerged. No rejected experiment is restored.
+
+Two initial survey passes compared recording on/off for six update shapes at
+1k/10k/100k inputs, five alternating pairs each. In the first recorded 100k
+scan update, relocation took 7.031 ms: deletion 0.193 ms, placement 1.836 ms,
+link repair 1.257 ms, and the empty-page check 2.819 ms. There were 4,545 growth
+rewrites, of which 4,489 returned to the identical page/slot and 56 changed
+location. The original function scans table links before deciding whether to
+free the old page, even after a replacement has been installed on that page.
+
+The change skips `maybe_free_heap` only when the replacement page equals the
+old page. The installed `snapshot.tables[name].links[index]` then proves
+`still_used` is true: the original function would return without mutation or
+error. Cross-page moves retain the full scan and free-page behavior. Every
+record read/validation, delete/reinsert, neighbor patch, catalog patch, index
+update, WAL operation and sync remains in its original order. No page or WAL
+format changes. Test-only `ForceRelocationFreeScan` restores the original call.
+New timers separate deletion, placement, link repair and empty-page checking;
+all added measurement code and fields are excluded from production builds.
+
+Validation: formatting, strict all-target Clippy, locked all-target build and
+locked tests pass (664 passed, zero failed, 70 ignored, including the doctest).
+The focused recovery test compares exact database and WAL bytes, error strings,
+and reopened data/indexes for original/candidate paths before log sync, after
+log sync, and during checkpoint; it asserts same-slot growth actually occurs.
+These are injected failures, not physical power-loss tests. Existing relocation,
+rollback and recovery suites also pass.
+
+Three comparison passes use fresh database copies, alternating arm order, five
+pairs for each of six shapes and three sizes (540 timed statements). Together
+with the two initial surveys this is 900 timed statements. Both arms have phase
+recording disabled in the two headline passes; one separate recorded pass
+explains the result. All commits are durable; no sync-suspension diagnostics
+are used. Each pair checks complete database bytes, independent expected rows,
+counts, row IDs, next ID, reopened index postings, checksums and empty final WAL.
+No-op updates preserve the original file bytes. Fixtures have two user indexes
+and an unrelated table index. Growth/shrink/key controls affect at most 1,000
+rows; scan updates match half the input rows. NULL-to-integer key updates may
+grow records and therefore exercise relocation too.
+
+Durable wall medians, candidate / original in milliseconds:
+
+| Input rows | Workload | Pass 1 | Pass 2 |
+| ---: | --- | ---: | ---: |
+| 1000 | update-index | 11.440 / 12.743 | 12.302 / 13.211 |
+| 1000 | update-scan | 13.607 / 13.831 | 13.639 / 14.387 |
+| 1000 | update-grow | 16.527 / 16.910 | 16.762 / 16.591 |
+| 1000 | update-shrink | 13.108 / 11.616 | 12.953 / 14.099 |
+| 1000 | update-noop | 0.280 / 0.274 | 0.297 / 0.301 |
+| 1000 | update-key | 14.297 / 14.751 | 13.339 / 14.176 |
+| 10000 | update-index | 12.268 / 12.114 | 12.427 / 12.242 |
+| 10000 | update-scan | 18.028 / 21.426 | 18.120 / 21.249 |
+| 10000 | update-grow | 17.026 / 17.896 | 16.617 / 16.326 |
+| 10000 | update-shrink | 13.674 / 12.637 | 12.591 / 12.478 |
+| 10000 | update-noop | 0.557 / 0.570 | 0.581 / 0.572 |
+| 10000 | update-key | 16.391 / 16.323 | 16.858 / 16.470 |
+| 100000 | update-index | 13.661 / 14.812 | 14.357 / 13.952 |
+| 100000 | update-scan | 51.583 / 54.712 | 51.560 / 54.808 |
+| 100000 | update-grow | 18.671 / 18.363 | 18.007 / 18.174 |
+| 100000 | update-shrink | 16.179 / 15.715 | 16.471 / 15.565 |
+| 100000 | update-noop | 2.400 / 2.454 | 2.428 / 2.316 |
+| 100000 | update-key | 19.600 / 19.332 | 20.021 / 20.282 |
+
+The 100k scan improves 5.7–5.9%; the 10k scan improves 14.7–15.9%.
+The gain depends on same-page growth and how far the old occupancy scan walks,
+not merely the input row count. Other controls are mixed, including regressions:
+100k shrink is 3.0–5.8% slower and key updates vary from 1.4% slower to 1.3%
+faster. Shrink and no-op bypass this change, illustrating run variability but
+not proving the cause of every difference. There is no universal speedup claim.
+
+In the recorded 100k scan, the empty-page interval falls from 3.458 to 0.158 ms;
+relocation falls from 7.643 to 4.332 ms. Placement is 1.828 / 1.822 ms and link
+repair 1.265 / 1.264 ms (candidate / original). Location counts remain 4,489
+identical and 56 changed. Each arm writes 6,309,996 WAL bytes in 1,539 frames.
+The timers are nested and add per-row clock overhead; their medians must not
+be summed or interpreted as production latency. Recorded wall is 66.529 /
+68.072 ms. All raw samples and ranges are archived. Five samples per arm do
+not establish tail, concurrent, or cold-cache performance.
+
+```sh
+cargo test --locked --lib milestone74_updates_match_full_free_scan
+cargo test --locked --lib milestone74_free_scan_preserves_wal_and_recovery
+cargo test --release --locked --lib executor::tests::profile_milestone74 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::profile_milestone74 -- --ignored --nocapture --exact
+```
+
+The direct occupied-page proof, byte/recovery equivalence and repeatable durable
+scan-update improvement justify this narrow change. Next: investigate placement
+and link-repair work with the new measurements, retaining all stored-record
+validation and measuring cross-page growth separately from same-page growth.
