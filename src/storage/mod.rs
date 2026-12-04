@@ -35,8 +35,8 @@ pub(crate) use edit::{
 };
 #[cfg(test)]
 pub(crate) use page::{
-    ForceBitwiseCrc, ForceChecksumRecheck, ForcePerCellCompact, TYPE_HEAP, init_slotted,
-    insert_cell, seal,
+    ForceBitwiseCrc, ForceChecksumRecheck, ForcePerCellCompact, ForceRepeatedSlotScan, TYPE_HEAP,
+    init_slotted, insert_cell, seal,
 };
 pub use page::{MAX_RECORD_LEN, PAGE_SIZE};
 pub(crate) use page::{Page, cell, live_slots, page_id_of, verify};

@@ -385,6 +385,7 @@ pub(crate) fn set_next_page(page: &mut Page, next: u32) {
 }
 
 /// Largest payload `insert_cell` can still place, after a compaction.
+#[cfg(test)]
 pub(crate) fn max_payload(page: &Page) -> usize {
     let bytes = page.as_slice();
     let lower = read_u16(bytes, OFF_LOWER) as usize;
@@ -397,7 +398,98 @@ pub(crate) fn max_payload(page: &Page) -> usize {
     }
 }
 
+#[cfg(test)]
+thread_local! { static REPEAT_SLOT_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+pub(crate) struct ForceRepeatedSlotScan(bool);
+#[cfg(test)]
+impl ForceRepeatedSlotScan {
+    pub(crate) fn new() -> Self {
+        Self(REPEAT_SLOT_SCAN.with(|f| f.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for ForceRepeatedSlotScan {
+    fn drop(&mut self) {
+        REPEAT_SLOT_SCAN.with(|f| f.set(self.0));
+    }
+}
+fn insertion_capacity(page: &Page, free_slot: Option<u16>) -> usize {
+    let bytes = page.as_slice();
+    let contiguous =
+        (read_u16(bytes, OFF_UPPER) as usize).saturating_sub(read_u16(bytes, OFF_LOWER) as usize);
+    if free_slot.is_some() {
+        contiguous
+    } else {
+        contiguous.saturating_sub(SLOT_LEN)
+    }
+}
+
 pub(crate) fn insert_cell(page: &mut Page, payload: &[u8]) -> Result<u16, InsertError> {
+    #[cfg(test)]
+    if REPEAT_SLOT_SCAN.with(std::cell::Cell::get) {
+        return insert_cell_original(page, payload);
+    }
+    if payload.len() > MAX_RECORD_LEN {
+        return Err(InsertError::TooBig);
+    }
+    let mut free_slot = lowest_free_slot(page.as_slice());
+    let mut capacity = insertion_capacity(page, free_slot);
+    if capacity < payload.len() {
+        compact(page).map_err(|_| InsertError::Full)?;
+        // Compaction mutates the page; refresh even for malformed input.
+        free_slot = lowest_free_slot(page.as_slice());
+        capacity = insertion_capacity(page, free_slot);
+    }
+    if capacity < payload.len() {
+        return Err(InsertError::Full);
+    }
+
+    let bytes = page.as_slice();
+    let upper = read_u16(bytes, OFF_UPPER) as usize;
+    let Some(offset) = upper.checked_sub(payload.len()) else {
+        return Err(InsertError::Full);
+    };
+    let Ok(offset_u16) = u16::try_from(offset) else {
+        return Err(InsertError::Full);
+    };
+    let Ok(length_u16) = u16::try_from(payload.len()) else {
+        return Err(InsertError::TooBig);
+    };
+    let appended = match free_slot {
+        Some(slot) => (slot, None),
+        None => {
+            let slot = read_u16(bytes, OFF_SLOTS);
+            let Some(next) = slot.checked_add(1) else {
+                return Err(InsertError::Full);
+            };
+            let Some(lower) = (read_u16(bytes, OFF_LOWER) as usize).checked_add(SLOT_LEN) else {
+                return Err(InsertError::Full);
+            };
+            let Ok(lower_u16) = u16::try_from(lower) else {
+                return Err(InsertError::Full);
+            };
+            if slot_directory(slot).is_none() {
+                return Err(InsertError::Full);
+            }
+            (slot, Some((next, lower_u16)))
+        }
+    };
+    let (slot, appended) = appended;
+
+    let bytes = page.as_mut_slice();
+    bytes[offset..offset + payload.len()].copy_from_slice(payload);
+    write_u16(bytes, OFF_UPPER, offset_u16);
+    if let Some((next, lower)) = appended {
+        write_u16(bytes, OFF_SLOTS, next);
+        write_u16(bytes, OFF_LOWER, lower);
+    }
+    write_slot(bytes, slot, offset_u16, length_u16);
+    Ok(slot)
+}
+
+#[cfg(test)]
+fn insert_cell_original(page: &mut Page, payload: &[u8]) -> Result<u16, InsertError> {
     if payload.len() > MAX_RECORD_LEN {
         return Err(InsertError::TooBig);
     }
@@ -794,6 +886,7 @@ fn compact_per_cell(page: &mut Page) -> Result<(), DbError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn has_free_slot(bytes: &[u8]) -> bool {
     lowest_free_slot(bytes).is_some()
 }
@@ -1075,6 +1168,53 @@ mod tests {
                 );
                 if corruption == 0 {
                     assert!(actual.is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn insertion_scan_reuse_matches_original_pages_and_errors() {
+        for seed in 0..64usize {
+            let mut base = Page::new();
+            init_slotted(&mut base, TYPE_HEAP, 17);
+            for i in 0..80usize {
+                if insert_cell_original(&mut base, &vec![i as u8; 1 + (seed * 17 + i * 37) % 99])
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let count = read_u16(base.as_slice(), OFF_SLOTS);
+            for slot in 0..count {
+                if (usize::from(slot) + seed).is_multiple_of(3) {
+                    delete_cell(&mut base, slot).unwrap();
+                }
+            }
+            for corruption in 0..6 {
+                let mut input = base.clone();
+                match corruption {
+                    1 => write_u16(input.as_mut_slice(), OFF_UPPER, PAGE_SIZE as u16),
+                    2 => write_u16(input.as_mut_slice(), OFF_SLOTS, u16::MAX),
+                    3 => write_slot(input.as_mut_slice(), 1, (PAGE_SIZE - 1) as u16, 10),
+                    4 => write_slot(input.as_mut_slice(), 1, 0, 1),
+                    5 => write_u16(input.as_mut_slice(), OFF_LOWER, u16::MAX),
+                    _ => (),
+                }
+                for len in [0, 1, 32, 250, MAX_RECORD_LEN, MAX_RECORD_LEN + 1] {
+                    let mut fast = input.clone();
+                    let mut old = input.clone();
+                    let payload = vec![0x71; len];
+                    assert_eq!(
+                        insert_cell(&mut fast, &payload),
+                        insert_cell_original(&mut old, &payload),
+                        "seed={seed} corruption={corruption} len={len}"
+                    );
+                    assert_eq!(
+                        fast.as_slice(),
+                        old.as_slice(),
+                        "seed={seed} corruption={corruption} len={len}"
+                    );
                 }
             }
         }
