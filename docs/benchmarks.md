@@ -4901,3 +4901,104 @@ Production code, storage formats and recovery remain M74. Next: broaden the
 profile to insert-heavy and cross-page growth workloads before spending more
 work on the small same-page placement interval. Do not adopt this experiment
 without new end-to-end evidence; preserve all validation checks.
+## Milestone 76 — insert batches and cross-page growth survey
+
+Baseline: M75 merge `b9a89be65fdc9c7b01f1fe1c9279601351119879` (production
+behavior remains M74). This milestone adds reproducible workload models and a
+test-only cross-page relocation counter; it does not change production placement,
+page/WAL formats, synchronization, validation or recovery. M75's slot-scan
+experiment remains unadopted.
+
+The survey covers insert batches of 32 and 512 rows, each with 16-byte and
+1,024-byte text values, plus growth updates to 256-byte and 1,800-byte text.
+Growth updates match even IDs up to 2,000: 500 affected rows at 1k inputs and
+1,000 at 10k/100k. Inserts append fresh IDs with bucket 1. Fixtures use the
+existing deterministic 0x3100 model, two user indexes and an unrelated table
+index. SQL construction and expected-model construction are outside timing;
+SQL parsing, execution and the durable commit are inside timing.
+
+Two sequential release passes run five alternating recording-off/on pairs for
+six shapes at 1k/10k/100k: 360 timed statements in the final survey. Both arms
+run identical production behavior. Each fresh database copy is warmed with
+COUNT; the measured statement is executed once. Every pair checks complete
+database byte equality, statement kind/count, independent row values, IDs and
+next ID, reopened index postings, page checksums and an empty post-commit WAL.
+Recording-disabled profiles must remain entirely zero. Normal synchronization
+is enabled throughout. This is a survey, not a candidate/reference speedup test.
+
+Formatting, strict all-target Clippy, locked all-target build and locked tests
+pass: **665 passed, zero failures, 71 ignored**, including the doctest. The
+new normal test runs the entire workload matrix at 128 input rows; the release
+survey remains ignored by default. Existing failure/recovery tests pass; no new
+physical power-loss claim is made.
+
+Durable wall medians with recording disabled, milliseconds:
+
+| Input rows | Workload | Pass 1 | Pass 2 |
+| ---: | --- | ---: | ---: |
+| 1000 | insert-32 | 11.963 | 13.974 |
+| 1000 | insert-512 | 17.251 | 15.933 |
+| 1000 | insert-wide-32 | 14.011 | 13.883 |
+| 1000 | insert-wide-512 | 18.111 | 18.675 |
+| 1000 | update-grow-1800 | 16.757 | 18.357 |
+| 1000 | update-grow-256 | 17.451 | 17.115 |
+| 10000 | insert-32 | 13.636 | 13.783 |
+| 10000 | insert-512 | 15.946 | 16.154 |
+| 10000 | insert-wide-32 | 14.083 | 14.098 |
+| 10000 | insert-wide-512 | 17.625 | 17.381 |
+| 10000 | update-grow-1800 | 21.564 | 21.626 |
+| 10000 | update-grow-256 | 21.690 | 19.677 |
+| 100000 | insert-32 | 15.710 | 14.748 |
+| 100000 | insert-512 | 18.191 | 18.049 |
+| 100000 | insert-wide-32 | 15.759 | 15.079 |
+| 100000 | insert-wide-512 | 19.943 | 19.087 |
+| 100000 | update-grow-1800 | 24.426 | 25.964 |
+| 100000 | update-grow-256 | 22.713 | 22.324 |
+
+Recorded pass-2 diagnostics at 100k input rows (milliseconds except counts):
+
+| Workload | Parse | Apply | Placement | Link repair | Cross-page moves | WAL frames | WAL bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| insert-32 | 0.062 | 0.348 | 0.000 | 0.000 | 0 | 10 | 41096 |
+| insert-512 | 0.757 | 2.346 | 0.000 | 0.000 | 0 | 27 | 110796 |
+| insert-wide-32 | 0.117 | 0.368 | 0.000 | 0.000 | 0 | 20 | 82096 |
+| insert-wide-512 | 1.618 | 2.807 | 0.000 | 0.000 | 0 | 189 | 774996 |
+| update-grow-1800 | 0.019 | 3.748 | 0.826 | 0.286 | 970 | 1002 | 4108296 |
+| update-grow-256 | 0.015 | 3.392 | 0.808 | 0.262 | 820 | 852 | 3493296 |
+
+The growth cases each report 1,000 changed-location rewrites at 100k inputs,
+but only 820 (256-byte) and 970 (1,800-byte) moves cross page boundaries.
+The rest change slots on their original page. The new counter avoids treating
+all changed locations as cross-page moves. Both passes have the same counts.
+Placement takes about 0.81–0.83 ms and link repair 0.26–0.29 ms in these cases;
+optimizing only these intervals has limited potential on roughly 22–26 ms
+durable statements. Insert application ranges from about 0.35 ms for 32 rows
+to 2.35–2.81 ms for 512 rows. Durable WAL/database sync and WAL clearing remain
+substantial costs. Timers are nested and medians are not additive; recorded
+wall differs from unrecorded wall, sometimes in either direction due to noise.
+Do not interpret recording overhead as an optimization result.
+
+Code inspection gives a stronger next hypothesis: when reinsertion into the
+source page fails, `rewrite_row` allocates a fresh heap page for that row. It
+does not attempt reuse of pages allocated for earlier relocations in the same
+statement. The 256-byte case therefore writes 3,493,296 WAL bytes in 852 frames
+for 1,000 updates, while the 1,800-byte case writes 4,108,296 bytes in 1,002
+frames. This is evidence of a placement opportunity, not proof that an alternate
+policy is faster or correct. Packing relocated rows could reduce newly allocated
+pages and full-page WAL volume, but would intentionally change database bytes.
+
+Next: prototype statement-local reuse of relocation destination pages, retaining
+record/link validation and error/commit ordering. Compare logical data, indexes,
+free-page accounting, failure rollback and redo recovery against the current
+path; measure allocation, WAL volume and durable latency across same-page,
+cross-page, small and no-op controls. Require evidence before adopting a new
+placement policy. No prior rejected experiment is revived by this survey.
+
+```sh
+cargo test --locked --lib milestone76_write_survey_matches_independent_models
+cargo test --release --locked --lib executor::tests::profile_milestone76 -- --ignored --nocapture --exact
+```
+
+All final raw logs, samples and ranges are archived. Five samples per arm do
+not establish cold-cache, tail or concurrent-workload performance. This milestone
+ends with a measured next hypothesis rather than a production speedup claim.

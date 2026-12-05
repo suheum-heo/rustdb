@@ -580,7 +580,7 @@ impl Editor {
         #[cfg(test)]
         drop(timer);
         #[cfg(test)]
-        profile::note_relocation(relocated == link);
+        profile::note_relocation(relocated == link, relocated.page == link.page);
         #[cfg(test)]
         let timer = profile::Timer::new(|p| &mut p.relocate_links);
         self.snapshot.tables.get_mut(name).expect("table").links[index] = relocated;
