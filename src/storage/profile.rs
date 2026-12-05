@@ -96,6 +96,8 @@ pub(crate) struct Profile {
     #[cfg(test)]
     pub relocate_moved: u64,
     #[cfg(test)]
+    pub relocate_cross_page: u64,
+    #[cfg(test)]
     pub update_rewrite: Duration,
     #[cfg(test)]
     pub group_collect: Duration,
@@ -317,6 +319,7 @@ thread_local! {
         relocate_free: Duration::ZERO,
         relocate_same: 0,
         relocate_moved: 0,
+        relocate_cross_page: 0,
         update_rewrite: Duration::ZERO,
         group_collect: Duration::ZERO,
         group_materialize: Duration::ZERO,
@@ -856,7 +859,10 @@ pub(crate) fn note_full_image_validation(rows: usize) {
 }
 
 #[cfg(test)]
-pub(crate) fn note_relocation(same: bool) {
+pub(crate) fn note_relocation(same: bool, same_page: bool) {
+    if !same_page {
+        note_u64(|p| &mut p.relocate_cross_page, 1);
+    }
     if same {
         note_u64(|p| &mut p.relocate_same, 1);
     } else {

@@ -29274,6 +29274,296 @@ mod tests {
         }
     }
 
+    fn milestone76_model(kind: &str, rows: i64) -> (String, Vec<Vec<Value>>, usize) {
+        let mut expected = milestone54_model("count", rows).0;
+        if kind.starts_with("insert") {
+            let count = if kind.ends_with("512") { 512 } else { 32 };
+            let text = "x".repeat(if kind.contains("wide") { 1024 } else { 16 });
+            let mut values = Vec::new();
+            for offset in 1..=count {
+                let id = rows + offset as i64;
+                values.push(format!("({id}, '{text}', TRUE, 1)"));
+                expected.push(vec![
+                    Value::Integer(id),
+                    Value::Text(text.clone()),
+                    Value::Boolean(true),
+                    Value::Integer(1),
+                ]);
+            }
+            return (
+                format!("INSERT INTO users VALUES {};", values.join(",")),
+                expected,
+                count,
+            );
+        }
+        let text = "g".repeat(if kind.ends_with("1800") { 1800 } else { 256 });
+        let mut affected = 0;
+        for row in &mut expected {
+            if row[2] == Value::Boolean(true) && matches!(row[0], Value::Integer(id) if id <= 2000)
+            {
+                row[1] = Value::Text(text.clone());
+                affected += 1;
+            }
+        }
+        (
+            format!("UPDATE users SET name = '{text}' WHERE active = TRUE AND id <= 2000;"),
+            expected,
+            affected,
+        )
+    }
+
+    fn milestone76_profile(rows: i64, samples: usize) {
+        let _phases = crate::storage::enable_phases();
+        crate::storage::set_phases_enabled(false);
+        let (_dir, base) = seed_delete_db("m76-base", rows, 0x3100);
+        let mut setup = Database::open(&base).unwrap();
+        setup.execute("CREATE TABLE labels (bucket INT, tag TEXT); INSERT INTO labels VALUES (0, 'a'), (1, 'b'), (2, 'c'), (3, 'd'); CREATE INDEX idx_labels_bucket ON labels(bucket);").unwrap();
+        drop(setup);
+        let base_bytes = db_file(&base);
+        println!(
+            "milestone76 fixture rows={rows} file_bytes={} seed=0x3100 user_indexes=2 label_rows=4 label_indexes=1 durable={}",
+            base_bytes.len(),
+            std::env::var("RUSTDB_SUSPEND_SYNC").as_deref() != Ok("1")
+        );
+        for kind in [
+            "insert-32",
+            "insert-512",
+            "insert-wide-32",
+            "insert-wide-512",
+            "update-grow-256",
+            "update-grow-1800",
+        ] {
+            let (sql, expected, affected) = milestone76_model(kind, rows);
+            let read = false;
+            let expected_query: Vec<Vec<Value>> = Vec::new();
+            let expected_ids: Vec<u64> = expected
+                .iter()
+                .map(|r| {
+                    let Value::Integer(id) = r[0] else {
+                        unreachable!()
+                    };
+                    id as u64
+                })
+                .collect();
+            let expected_next = rows as u64
+                + 1
+                + if kind.starts_with("insert") {
+                    affected as u64
+                } else {
+                    0
+                };
+            let mut off_walls = Vec::new();
+            let mut on_walls = Vec::new();
+            println!("milestone76 workload kind={kind} rows={rows} sql={sql}");
+            for n in 0..samples {
+                let run = |legacy: bool| {
+                    let _sync = (std::env::var("RUSTDB_SUSPEND_SYNC").as_deref() == Ok("1"))
+                        .then(crate::storage::SuspendSync::new);
+                    let enabled = legacy;
+
+                    // Both arms use production behavior; only recording differs.
+
+                    crate::storage::set_phases_enabled(false);
+                    let (_dir, path, mut db) =
+                        open_copy(&base, &format!("m76-{kind}-{rows}-{n}-{enabled}"));
+                    if kind == "ten-no-bucket" {
+                        db.execute("DROP INDEX idx_users_bucket;").unwrap();
+                    }
+                    db.execute(if read {
+                        &sql
+                    } else {
+                        "SELECT COUNT(*) FROM users;"
+                    })
+                    .unwrap();
+                    crate::storage::reset_phases();
+                    crate::storage::set_phases_enabled(enabled);
+                    let started = std::time::Instant::now();
+                    let result = db.execute(&sql).unwrap().pop().unwrap();
+                    let wall_ns = started.elapsed().as_nanos();
+                    let p = crate::storage::take_phases();
+                    println!(
+                        "milestone76_detail recorded={legacy} kind={kind} rows={rows} n={n} recording={enabled} wall_ns={wall_ns} clone_ns={} request_ns={} rewrite_ns={} encode_ns={} overwrite_ns={} indexes_ns={} finish_ns={} relocate_ns={} compact_ns={}",
+                        p.snapshot_clone.as_nanos(),
+                        p.update_request.as_nanos(),
+                        p.update_rewrite.as_nanos(),
+                        p.update_encode.as_nanos(),
+                        p.update_overwrite.as_nanos(),
+                        p.update_indexes.as_nanos(),
+                        p.update_finish.as_nanos(),
+                        p.update_relocate.as_nanos(),
+                        p.update_compact.as_nanos()
+                    );
+                    println!(
+                        "milestone76_relocation kind={kind} rows={rows} n={n} recorded={legacy} recording={enabled} delete_ns={} place_ns={} links_ns={} free_ns={} same={} moved={} cross_page={}",
+                        p.relocate_delete.as_nanos(),
+                        p.relocate_place.as_nanos(),
+                        p.relocate_links.as_nanos(),
+                        p.relocate_free.as_nanos(),
+                        p.relocate_same,
+                        p.relocate_moved,
+                        p.relocate_cross_page
+                    );
+                    if enabled && (kind == "update-noop" || kind == "update-shrink") {
+                        assert_eq!(p.relocate_same + p.relocate_moved, 0);
+                    }
+                    crate::storage::set_phases_enabled(false);
+                    if read {
+                        assert!(matches!(result, StatementResult::Query(_)));
+                    } else if kind.starts_with("insert") {
+                        assert!(matches!(result, StatementResult::Insert { .. }));
+                    } else if kind.starts_with("update") {
+                        assert!(matches!(result, StatementResult::Update { .. }));
+                    } else {
+                        assert!(matches!(result, StatementResult::Delete { .. }));
+                    }
+                    let count = match &result {
+                        StatementResult::Query(query) => {
+                            let mut actual = query.rows.clone();
+                            if kind == "group" {
+                                actual.sort_by_key(|r| match r[0] {
+                                    Value::Integer(i) => i,
+                                    Value::Null => -1,
+                                    _ => unreachable!(),
+                                });
+                            }
+                            assert_eq!(actual, expected_query, "{kind}");
+                            query.rows.len()
+                        }
+                        StatementResult::Insert { count }
+                        | StatementResult::Update { count }
+                        | StatementResult::Delete { count } => {
+                            assert_eq!(*count, affected, "{kind}");
+                            *count
+                        }
+                        StatementResult::Ok => panic!("unexpected {kind} result"),
+                    };
+                    assert_eq!(db.table("users").unwrap().rows(), expected, "{kind}");
+                    assert_eq!(db.table("users").unwrap().row_ids(), expected_ids, "{kind}");
+                    assert_eq!(
+                        db.table("users").unwrap().next_row_id(),
+                        expected_next,
+                        "{kind}"
+                    );
+                    let bytes = db_file(&path);
+                    if kind == "update-noop" {
+                        assert_eq!(bytes, base_bytes);
+                    }
+                    assert_eq!(wal_len(&path), 0);
+                    if read {
+                        assert_eq!(bytes, base_bytes, "read wrote database");
+                    } else {
+                        drop(db);
+                        let mut reopened = Database::open(&path).unwrap();
+                        assert_eq!(
+                            reopened.table("users").unwrap().rows(),
+                            expected,
+                            "reopen {kind}"
+                        );
+                        assert_eq!(reopened.table("users").unwrap().row_ids(), expected_ids);
+                        assert_eq!(
+                            reopened.table("users").unwrap().next_row_id(),
+                            expected_next
+                        );
+                        assert_eq!(
+                            index_postings(&mut reopened, "idx_users_id"),
+                            reference_postings(&expected, &expected_ids, 0)
+                        );
+                        if kind != "ten-no-bucket" {
+                            assert_eq!(
+                                index_postings(&mut reopened, "idx_users_bucket"),
+                                reference_postings(&expected, &expected_ids, 3)
+                            );
+                        }
+                        assert_checksums(&path);
+                    }
+                    if enabled {
+                        if read || kind == "update-noop" {
+                            assert_eq!(p.wal_bytes, 0);
+                            assert_eq!(p.frames, 0);
+                        } else {
+                            assert!(p.wal_bytes > 0);
+                            assert!(p.frames > 0);
+                        }
+                        let wall = wall_ns / 1000;
+                        println!(
+                            "milestone76 sample recorded={legacy} kind={kind} rows={rows} n={n} enabled=true wall_ns={wall_ns} count={count} gap_us={} parse_us={} memory_us={} prepare_us={} image_validate_us={} apply_us={} decode_us={} heap_us={} index_us={} compare_us={} wal_encode_us={} wal_write_us={} wal_sync_us={} db_write_us={} db_sync_us={} wal_clear_us={} wal_bytes={} frames={}",
+                            wall as i128 - milestone50_accounted(&p) as i128,
+                            p.parse.as_micros(),
+                            p.memory.as_micros(),
+                            p.prepare.as_micros(),
+                            p.image_validate.as_micros(),
+                            p.apply.as_micros(),
+                            p.decode.as_micros(),
+                            p.heap_edit.as_micros(),
+                            p.index_edit.as_micros(),
+                            p.compare.as_micros(),
+                            p.wal_encode.as_micros(),
+                            p.wal_write.as_micros(),
+                            p.wal_sync.as_micros(),
+                            p.db_write.as_micros(),
+                            p.db_sync.as_micros(),
+                            p.wal_clear.as_micros(),
+                            p.wal_bytes,
+                            p.frames
+                        );
+                        println!(
+                            "milestone76 storage kind={kind} rows={rows} n={n} heap_pages={} index_pages={} other_pages={} bulk_spans={} leaf_merges={} internal_merges={} ancestor_writes={} freed={} leaf_decodes={}",
+                            p.heap_pages,
+                            p.index_pages,
+                            p.other_pages,
+                            p.bulk_spans,
+                            p.leaf_merges,
+                            p.internal_merges,
+                            p.ancestor_writes,
+                            p.pages_freed,
+                            p.leaf_decodes
+                        );
+                    } else {
+                        assert_eq!(p, Default::default());
+                        println!(
+                            "milestone76 sample recorded={legacy} kind={kind} rows={rows} n={n} enabled=false wall_ns={wall_ns} count={count}"
+                        );
+                    }
+                    (wall_ns, result, bytes)
+                };
+                let (off, on) = if n % 2 == 0 {
+                    (run(false), run(true))
+                } else {
+                    let on = run(true);
+                    (run(false), on)
+                };
+                assert_eq!((&off.1, &off.2), (&on.1, &on.2), "{kind}");
+                off_walls.push(off.0);
+                on_walls.push(on.0);
+            }
+            println!(
+                "milestone76 median kind={kind} rows={rows} samples={samples} unrecorded_ns={} recorded_ns={} off_min={} off_max={} on_min={} on_max={}",
+                median(&off_walls),
+                median(&on_walls),
+                off_walls.iter().min().unwrap(),
+                off_walls.iter().max().unwrap(),
+                on_walls.iter().min().unwrap(),
+                on_walls.iter().max().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn milestone76_write_survey_matches_independent_models() {
+        milestone76_profile(128, 1);
+    }
+
+    #[test]
+    #[ignore = "release insert and cross-page growth survey"]
+    fn profile_milestone76() {
+        println!(
+            "milestone76 baseline=b9a89be65fdc9c7b01f1fe1c9279601351119879 samples=5 durable=true"
+        );
+        for rows in [1_000, 10_000, 100_000] {
+            milestone76_profile(rows, 5);
+        }
+    }
+
     #[test]
     fn ordered_validation_matches_hash_for_inserts_and_schema_edits() {
         let (_dir, base) = publish_image_fixture("m53-images");
