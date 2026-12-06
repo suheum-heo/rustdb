@@ -30,8 +30,8 @@ pub(crate) use btree::ForceLatePresence;
 pub(crate) use btree::ForcePriorPlan;
 #[cfg(test)]
 pub(crate) use edit::{
-    ForceCloneUpdateValues, ForceDoomedHeapPatches, ForceFreeListSort, ForcePerRowUnlink,
-    ForceRelocationFreeScan, ForceRepeatedUpdateDecode, ForceRowMap,
+    ForceCloneUpdateValues, ForceDoomedHeapPatches, ForceFreeListSort, ForceFreshRelocationPage,
+    ForcePerRowUnlink, ForceRelocationFreeScan, ForceRepeatedUpdateDecode, ForceRowMap,
 };
 #[cfg(test)]
 pub(crate) use page::{
