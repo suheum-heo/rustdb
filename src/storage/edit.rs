@@ -128,12 +128,40 @@ fn relocation_free_scan_forced() -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! { static FRESH_RELOCATION_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+pub(crate) struct ForceFreshRelocationPage(bool);
+#[cfg(test)]
+impl ForceFreshRelocationPage {
+    pub(crate) fn new() -> Self {
+        Self(FRESH_RELOCATION_PAGE.with(|f| f.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for ForceFreshRelocationPage {
+    fn drop(&mut self) {
+        FRESH_RELOCATION_PAGE.with(|f| f.set(self.0));
+    }
+}
+fn fresh_relocation_page_forced() -> bool {
+    #[cfg(test)]
+    {
+        FRESH_RELOCATION_PAGE.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 pub(crate) struct Editor {
     snapshot: Snapshot,
     pages: HashMap<u32, Page>,
     dirty: HashSet<u32>,
     freelist_dirty: bool,
     base_count: u32,
+    relocation_destination: Option<(u32, u32)>,
 }
 
 impl Editor {
@@ -145,6 +173,7 @@ impl Editor {
             dirty: HashSet::new(),
             freelist_dirty: false,
             base_count,
+            relocation_destination: None,
         }
     }
 
@@ -563,12 +592,7 @@ impl Editor {
                     }
                 }
                 Err(page::InsertError::Full) => {
-                    let page_id = self.alloc_heap(pager)?;
-                    let slot = self.insert_new_heap(page_id, &bytes)?;
-                    Link {
-                        page: page_id,
-                        slot,
-                    }
+                    self.place_relocated(pager, table_id, link.page, &bytes)?
                 }
                 Err(page::InsertError::TooBig) => {
                     return Err(DbError::Storage(format!(
@@ -947,6 +971,51 @@ impl Editor {
         Err(page::corrupt_file())
     }
 
+    fn place_relocated(
+        &mut self,
+        pager: &mut Pager,
+        table_id: u32,
+        source: u32,
+        bytes: &[u8],
+    ) -> Result<Link, DbError> {
+        if !fresh_relocation_page_forced()
+            && let Some((owner, page_id)) = self.relocation_destination
+            && owner == table_id
+            && page_id != source
+        {
+            match page::insert_cell(
+                self.pages
+                    .get_mut(&page_id)
+                    .expect("relocation destination"),
+                bytes,
+            ) {
+                Ok(slot) => {
+                    self.touch(page_id)?;
+                    return Ok(Link {
+                        page: page_id,
+                        slot,
+                    });
+                }
+                Err(page::InsertError::Full) => (),
+                Err(page::InsertError::TooBig) => {
+                    return Err(DbError::Storage(format!(
+                        "row exceeds the maximum record size of {} bytes",
+                        page::MAX_RECORD_LEN
+                    )));
+                }
+            }
+        }
+        let page_id = self.alloc_heap(pager)?;
+        let slot = self.insert_new_heap(page_id, bytes)?;
+        // Only this editor's most recent destination is eligible, and only
+        // for its owning table. free_page invalidates it before page reuse.
+        self.relocation_destination = Some((table_id, page_id));
+        Ok(Link {
+            page: page_id,
+            slot,
+        })
+    }
+
     fn insert_new_heap(&mut self, page_id: u32, bytes: &[u8]) -> Result<u16, DbError> {
         let mut page = Page::new();
         page::init_slotted(&mut page, page::TYPE_HEAP, page_id);
@@ -986,6 +1055,12 @@ impl Editor {
     }
 
     fn free_page(&mut self, page_id: u32) -> Result<(), DbError> {
+        if self
+            .relocation_destination
+            .is_some_and(|(_, id)| id == page_id)
+        {
+            self.relocation_destination = None;
+        }
         let mut page = Page::new();
         page::write_free_data(&mut page, page_id);
         self.pages.insert(page_id, page);

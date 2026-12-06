@@ -5002,3 +5002,94 @@ cargo test --release --locked --lib executor::tests::profile_milestone76 -- --ig
 All final raw logs, samples and ranges are archived. Five samples per arm do
 not establish cold-cache, tail or concurrent-workload performance. This milestone
 ends with a measured next hypothesis rather than a production speedup claim.
+## Milestone 77 — reuse the current relocation destination
+
+Baseline: M76 merge `6891d927e58b1e0ba9b977083cfcedc9f1ad835d`.
+M76 showed that growth updates allocate many nearly empty heap pages. When
+reinsertion into the source page fails, this change first tries the most recent
+relocation destination allocated by the current editor for the same table.
+A full destination falls back to the existing allocation path. The hint is one
+(table ID, page ID) pair, is cleared when that page is freed, and does not survive
+the editor. It cannot target another table or the just-failed source page.
+
+This intentionally changes physical placement, database file bytes and WAL
+volume. It does not change page/WAL formats or introduce a persistent free-space
+map. Original record decoding and validation, source-page insertion, neighbor
+patches, catalog/index maintenance, sealing, WAL commit and recovery remain.
+Destination pages were allocated and dirtied by this editor; failed insertion
+may compact them, and they remain in the dirty set. On failure the existing
+precommit undo/recovery mechanism applies. No old rejected experiment is restored.
+
+Validation: formatting, strict all-target Clippy, locked all-target build and
+locked tests pass: **667 passed, zero failures, 72 ignored**, including doctest.
+New recovery coverage uses indexed growth at both 256 and 1,800 bytes, comparing
+candidate/reference across BeforeLogSync, CommitSyncFailed, AfterLogSync,
+DuringCheckpoint(1), AfterDbSync and BeforeLogClear. Before-log failure preserves
+original memory rows and database bytes; reopen verifies the expected old or new
+rows, IDs, next ID, indexes, checksums and cleared WAL. Each case then deletes
+all rows and reinserts, verifying restart and reuse without file extension.
+These injected failures are not a physical power-loss test.
+
+Three release passes compare fresh copies of six M76 workloads at 1k/10k/100k
+inputs, five alternating pairs each: 540 timed statements. Two headline passes
+have recording disabled for both arms; one diagnostic pass records phases.
+`ForceFreshRelocationPage` restores allocation for each source-page failure.
+Both paths are checked independently against expected data, counts, IDs, next ID,
+reopened indexes, checksums and empty final WAL. Result objects match, but file
+byte equality is deliberately not required because packing is the change under
+test. Growth affects even IDs up to 2,000; inserts are unchanged-path controls.
+All measurements retain normal durable sync behavior.
+
+Durable wall medians, reused destination / fresh destination in milliseconds:
+
+| Input rows | Workload | Pass 1 | Pass 2 |
+| ---: | --- | ---: | ---: |
+| 1000 | insert-32 | 11.646 / 12.876 | 12.597 / 12.557 |
+| 1000 | insert-512 | 14.907 / 15.194 | 13.781 / 13.637 |
+| 1000 | insert-wide-32 | 12.028 / 12.209 | 13.584 / 13.036 |
+| 1000 | insert-wide-512 | 15.947 / 16.109 | 17.725 / 17.212 |
+| 1000 | update-grow-1800 | 15.580 / 16.088 | 15.067 / 15.914 |
+| 1000 | update-grow-256 | 12.262 / 17.147 | 12.862 / 17.216 |
+| 10000 | insert-32 | 12.150 / 12.467 | 11.877 / 10.738 |
+| 10000 | insert-512 | 14.800 / 13.876 | 14.779 / 14.772 |
+| 10000 | insert-wide-32 | 13.224 / 12.733 | 12.903 / 12.182 |
+| 10000 | insert-wide-512 | 16.864 / 17.140 | 16.600 / 16.689 |
+| 10000 | update-grow-1800 | 18.653 / 20.721 | 16.713 / 20.296 |
+| 10000 | update-grow-256 | 13.429 / 19.236 | 14.147 / 19.006 |
+| 100000 | insert-32 | 14.103 / 12.773 | 12.914 / 13.956 |
+| 100000 | insert-512 | 16.892 / 17.481 | 16.388 / 16.806 |
+| 100000 | insert-wide-32 | 14.215 / 14.582 | 14.503 / 13.507 |
+| 100000 | insert-wide-512 | 18.688 / 19.129 | 17.994 / 19.080 |
+| 100000 | update-grow-1800 | 19.878 / 22.605 | 19.324 / 22.065 |
+| 100000 | update-grow-256 | 16.290 / 21.918 | 16.396 / 21.566 |
+
+At 100k inputs, 256-byte growth improves 25.7% and 24.0%; 1,800-byte growth
+improves 12.1% and 12.4%. Insert controls remain mixed, including a 10.4%
+regression for insert-32 in pass 1 and a 7.5% gain in pass 2. This is not a
+universal speedup claim. Five samples per arm do not establish tail, cold-cache
+or concurrent performance. All sample ranges and raw logs are archived.
+
+Recorded 100k growth write volume, candidate / original:
+
+| Workload | WAL frames | WAL bytes |
+| --- | ---: | ---: |
+| 256-byte growth | 96 / 852 | 393,696 / 3,493,296 |
+| 1,800-byte growth | 517 / 1,002 | 2,119,796 / 4,108,296 |
+
+That is 88.7% and 48.4% fewer frames respectively, without weakening durability.
+Insert frame/byte counts remain identical in the recorded arms. Nested diagnostic
+timers include instrumentation overhead and must not be added or treated as
+production latency. The repeatable durable growth gains, substantially smaller
+WAL, independent logical checks and recovery/reuse coverage justify this narrow
+placement-policy change despite mixed controls.
+
+```sh
+cargo test --locked --lib milestone77_write_survey_matches_independent_models
+cargo test --locked --lib milestone77_relocation_recovery_and_reuse
+cargo test --release --locked --lib executor::tests::profile_milestone77 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::profile_milestone77 -- --ignored --nocapture --exact
+```
+
+Next: stress mixed-width repeated growth/shrink cycles and multiple table
+workloads before extending the one-destination policy. Re-profile after this
+packing improvement; do not infer that a broader free-space search is worthwhile.
