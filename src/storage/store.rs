@@ -1492,6 +1492,219 @@ mod tests {
         }
     }
 
+    fn milestone78_initial(count: u64) -> Vec<TableImage> {
+        ["alpha", "beta"]
+            .iter()
+            .map(|name| {
+                image(
+                    name,
+                    (1..=count)
+                        .map(|id| (id, sample((id % 7) as i64, "seed")))
+                        .collect(),
+                    count + 1,
+                )
+            })
+            .collect()
+    }
+
+    fn milestone78_indexes() -> Vec<IndexImage> {
+        ["alpha", "beta"]
+            .iter()
+            .map(|name| IndexImage {
+                name: format!("idx_{name}"),
+                table: (*name).into(),
+                column: "id".into(),
+            })
+            .collect()
+    }
+
+    fn milestone78_next(previous: &[TableImage], cycle: usize, count: u64) -> Vec<TableImage> {
+        let mut next = previous.to_vec();
+        let widths = [256, 1800, 8, 1024, 32, 2400];
+        for (table_number, table) in next.iter_mut().enumerate() {
+            if cycle % 6 == 4 {
+                table.rows.retain(|(id, _)| id % 3 != 0);
+                continue;
+            }
+            if cycle % 6 == 5 {
+                while table.rows.len() < count as usize {
+                    let id = table.next_row_id;
+                    table.next_row_id += 1;
+                    table.rows.push((id, sample((id % 7) as i64, "refill")));
+                }
+                continue;
+            }
+            for (id, values) in &mut table.rows {
+                let width = if (*id + cycle as u64 + table_number as u64).is_multiple_of(3) {
+                    12
+                } else {
+                    widths[(cycle + table_number) % widths.len()]
+                };
+                values[0] = Value::Integer(((*id + cycle as u64) % 7) as i64);
+                values[1] = Value::Text(
+                    char::from(b'a' + table_number as u8)
+                        .to_string()
+                        .repeat(width),
+                );
+            }
+        }
+        next
+    }
+
+    fn milestone78_check(store: &mut Store, loaded: &[TableImage], expected: &[TableImage]) {
+        assert_eq!(loaded.len(), expected.len());
+        for wanted in expected {
+            let actual = loaded.iter().find(|t| t.name == wanted.name).unwrap();
+            assert_eq!(actual.rows, wanted.rows);
+            assert_eq!(actual.columns, wanted.columns);
+            assert_eq!(actual.next_row_id, wanted.next_row_id);
+            let root = store.index_root(&format!("idx_{}", wanted.name)).unwrap();
+            for key in 0..7i64 {
+                let ids: Vec<_> = wanted
+                    .rows
+                    .iter()
+                    .filter(|(_, row)| row[0] == Value::Integer(key))
+                    .map(|(id, _)| (key, *id))
+                    .collect();
+                assert_eq!(store.read_index_equal(root, key).unwrap(), ids);
+            }
+        }
+        let mut owned = std::collections::HashSet::new();
+        for table in store.state.tables.values() {
+            let pages: std::collections::HashSet<_> = table.links.iter().map(|l| l.page).collect();
+            assert!(
+                pages.iter().all(|id| owned.insert(*id)),
+                "tables must not share heap pages"
+            );
+        }
+        let live: std::collections::HashSet<_> = store
+            .state
+            .tables
+            .values()
+            .flat_map(|t| t.links.iter().map(|l| l.page))
+            .collect();
+        assert!(store.state.free_ids.iter().all(|id| !live.contains(id)));
+        let free: std::collections::HashSet<_> = store.state.free_ids.iter().copied().collect();
+        assert_eq!(free.len(), store.state.free_ids.len());
+    }
+
+    fn milestone78_cycles(count: u64, samples: usize) {
+        let _phases = profile::enable();
+        let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
+        let indexes = milestone78_indexes();
+        for sample_number in 0..samples {
+            for legacy in if sample_number % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                let _guard = legacy.then(crate::storage::ForceFreshRelocationPage::new);
+                let file = TempPath::new();
+                let (mut store, _) = Store::open(file.path()).unwrap();
+                profile::set_enabled(false);
+                let mut expected = milestone78_initial(count);
+                store.publish(&expected).unwrap();
+                drop(store);
+                Store::migrate(file.path()).unwrap();
+                let (mut store, _) = Store::open(file.path()).unwrap();
+                store.publish_indexes(&expected, &indexes).unwrap();
+                let table_ids: Vec<_> = expected
+                    .iter()
+                    .map(|t| store.state.tables[&t.name].table_id)
+                    .collect();
+                for cycle in 0..12 {
+                    expected = milestone78_next(&expected, cycle, count);
+                    profile::reset();
+                    profile::set_enabled(recording);
+                    let start = std::time::Instant::now();
+                    store.publish_indexes(&expected, &indexes).unwrap();
+                    let wall = start.elapsed().as_nanos();
+                    let p = profile::take();
+                    profile::set_enabled(false);
+                    println!(
+                        "milestone78 rows={count} sample={sample_number} cycle={cycle} legacy={legacy} recording={recording} wall_ns={wall} wal_bytes={} frames={} file_bytes={} free_pages={} cross_page={}",
+                        p.wal_bytes,
+                        p.frames,
+                        fs::metadata(file.path()).unwrap().len(),
+                        store.state.free_ids.len(),
+                        p.relocate_cross_page
+                    );
+                    if !recording {
+                        assert_eq!(p, Default::default());
+                    }
+                    drop(store);
+                    let (mut reopened, loaded) = Store::open(file.path()).unwrap();
+                    milestone78_check(&mut reopened, &loaded, &expected);
+                    for (i, table) in expected.iter().enumerate() {
+                        assert_eq!(reopened.state.tables[&table.name].table_id, table_ids[i]);
+                    }
+                    store = reopened;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn milestone78_mixed_width_multi_table_cycles() {
+        milestone78_cycles(48, 1);
+    }
+
+    #[test]
+    fn milestone78_multi_table_recovery() {
+        let indexes = milestone78_indexes();
+        for legacy in [false, true] {
+            let _guard = legacy.then(crate::storage::ForceFreshRelocationPage::new);
+            for inject in [
+                Inject::BeforeLogSync,
+                Inject::CommitSyncFailed,
+                Inject::AfterLogSync,
+                Inject::DuringCheckpoint(1),
+                Inject::AfterDbSync,
+                Inject::BeforeLogClear,
+            ] {
+                let file = TempPath::new();
+                let (mut store, _) = Store::open(file.path()).unwrap();
+                let mut before = milestone78_initial(96);
+                store.publish(&before).unwrap();
+                drop(store);
+                Store::migrate(file.path()).unwrap();
+                let (mut store, _) = Store::open(file.path()).unwrap();
+                store.publish_indexes(&before, &indexes).unwrap();
+                before = milestone78_next(&before, 0, 96);
+                store.publish_indexes(&before, &indexes).unwrap();
+                let after = milestone78_next(&before, 1, 96);
+                let bytes = fs::read(file.path()).unwrap();
+                store.set_inject(inject);
+                assert!(store.publish_indexes(&after, &indexes).is_err());
+                if inject == Inject::BeforeLogSync {
+                    assert_eq!(fs::read(file.path()).unwrap(), bytes);
+                }
+                drop(store);
+                let (mut reopened, loaded) = Store::open(file.path()).unwrap();
+                let expected = if inject == Inject::BeforeLogSync {
+                    &before
+                } else {
+                    &after
+                };
+                milestone78_check(&mut reopened, &loaded, expected);
+                let next = milestone78_next(expected, 2, 96);
+                reopened.publish_indexes(&next, &indexes).unwrap();
+                drop(reopened);
+                let (mut reopened, loaded) = Store::open(file.path()).unwrap();
+                milestone78_check(&mut reopened, &loaded, &next);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release repeated mixed-width multi-table relocation survey"]
+    fn profile_milestone78() {
+        println!("milestone78 baseline=6e418e96daedf985a39bd6af25de1315fbee0ad9 durable=true");
+        for count in [128, 512, 2048] {
+            milestone78_cycles(count, 3);
+        }
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(128))]
         #[test]

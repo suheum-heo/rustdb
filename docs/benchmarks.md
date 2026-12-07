@@ -5093,3 +5093,89 @@ RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib executor::tests::pr
 Next: stress mixed-width repeated growth/shrink cycles and multiple table
 workloads before extending the one-destination policy. Re-profile after this
 packing improvement; do not infer that a broader free-space search is worthwhile.
+## Milestone 78 — repeated mixed-width multi-table relocation stress
+
+Baseline: M77 merge `6e418e96daedf985a39bd6af25de1315fbee0ad9`.
+This milestone adds tests and measurements; production behavior remains M77.
+The one-destination reuse policy is not broadened. Page/WAL formats, validation,
+commit ordering and recovery are unchanged.
+
+The new store-level workload publishes two indexed tables together through one
+editor, exercising the table-owner guard inside a publish rather than merely
+alternating independent SQL statements. Each 12-step history has two rounds of
+four mixed-width/key-changing updates, subset deletion and refill with fresh
+monotonic row IDs. Text widths exercised include 8, 12, 32, 256, 1,024 and 1,800
+bytes. About one third of rows stay at 12 bytes during update phases; duplicate
+integer index keys rotate modulo seven. Delete removes IDs divisible by three;
+refill restores the original row count without reusing deleted IDs.
+
+Fixture setup explicitly migrates the low-level store before creating indexes.
+Update, delete and append phases are separate: the store's row-set delete/append
+paths do not also rewrite surviving row values in the same publish. An early
+model combined those operations and failed its expected-data check; the final
+workload follows the supported statement mutation paths. No production fix is
+claimed for that test-model mismatch.
+
+After every commit the store is closed and reopened. Tests compare independently
+constructed rows, columns, row IDs and next IDs, all seven index-key postings,
+stable table identities, disjoint heap-page ownership across tables, unique free
+IDs, and live/free-page separation. Store open also performs its normal on-disk
+validation. Physical byte equality is not required between packed/fresh layouts.
+
+A separate recovery test grows both tables with changed index keys and injects
+BeforeLogSync, CommitSyncFailed, AfterLogSync, DuringCheckpoint(1), AfterDbSync,
+and BeforeLogClear, under both placement policies. Pre-log failure preserves
+the original database bytes. Reopen checks the expected old/new models and
+indexes, then another update commits and reopens successfully. These injected
+failures are not physical power-loss tests or exhaustive random histories.
+
+Formatting, strict all-target Clippy, locked all-target build and locked tests
+pass: **669 passed, zero failures, 73 ignored**, including the doctest. The two
+new normal tests cover 48-row cycles and 96-row recovery fixtures. The ignored
+release survey covers 128, 512 and 2,048 rows **per table**, three alternating-order
+history pairs per size. Two unrecorded passes and one recorded pass execute
+648 timed publishes (216 per pass). Models, setup, migration, reopen and checks
+are outside timing; each durable publish is timed. Histories retain their own
+previous layout, so this measures accumulated churn rather than a fresh-copy
+single statement. `ForceFreshRelocationPage` provides the original policy.
+
+Median sum of the 12 publish durations per history, reused / fresh destination,
+in milliseconds (median of three complete histories):
+
+| Rows per table | Pass 1 | Pass 2 |
+| ---: | ---: | ---: |
+| 128 | 162.832 / 160.444 | 151.592 / 153.963 |
+| 512 | 192.420 / 214.618 | 191.080 / 209.066 |
+| 2048 | 338.458 / 463.450 | 355.655 / 462.947 |
+
+At 2,048 rows per table, reuse improves history time by 27.0% and 23.2%; at
+512 rows, 10.3% and 8.6%. The 128-row case is mixed: 1.5% slower in pass 1 and
+1.5% faster in pass 2. There is no universal gain or tail-latency claim.
+
+Recorded cumulative volume and final file size, reused / fresh:
+
+| Rows per table | WAL frames over 12 publishes | WAL bytes | Final database bytes | Final free pages |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 1108 / 2135 | 4543952 / 8754652 | 618496 / 1024000 | 2 / 29 |
+| 512 | 4330 / 8674 | 17754152 / 35564552 | 2420736 / 4128768 | 9 / 122 |
+| 2048 | 17134 / 34694 | 70250552 / 142246552 | 9588736 / 16461824 | 24 / 476 |
+
+The 2,048-row histories reduce cumulative WAL frames by 50.6% and final database
+size by 41.8%. Smaller free lists are consistent with fewer pages allocated;
+they are not by themselves a leak check. Ownership/free-list checks and reopened
+logical results provide the accompanying correctness evidence. All raw statement
+samples, complete-history totals, and min/max ranges are archived. Recorded
+wall time includes instrumentation overhead and is not a production latency
+estimate. Three histories per arm do not establish concurrent, cold-cache,
+long-duration or tail behavior.
+
+```sh
+cargo test --locked --lib milestone78_
+cargo test --release --locked --lib storage::store::tests::profile_milestone78 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib storage::store::tests::profile_milestone78 -- --ignored --nocapture --exact
+```
+
+No supported-path correctness failure was found. Keep M77's bounded destination
+hint. Next: profile index maintenance during these key-changing growth histories
+before selecting another optimization; do not extend destination search merely
+because the current policy passes this stress matrix.
