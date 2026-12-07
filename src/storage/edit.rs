@@ -1488,9 +1488,17 @@ impl Editor {
             };
             match change {
                 IndexChange::Insert(key, row_id) => {
+                    #[cfg(test)]
+                    let _timer = profile::Timer::new(|p| &mut p.mutation_insert);
+                    #[cfg(test)]
+                    profile::note_index_mutation(true);
                     btree::insert(&mut nodes, root, key, row_id, btree::production())?
                 }
                 IndexChange::Delete(key, row_id) => {
+                    #[cfg(test)]
+                    let _timer = profile::Timer::new(|p| &mut p.mutation_delete);
+                    #[cfg(test)]
+                    profile::note_index_mutation(false);
                     btree::delete(&mut nodes, root, key, row_id, btree::production())?
                 }
             }
@@ -1503,6 +1511,8 @@ impl Editor {
     }
 
     fn rewrite_index_cell(&mut self, pager: &mut Pager, position: usize) -> Result<(), DbError> {
+        #[cfg(test)]
+        let _timer = profile::Timer::new(|p| &mut p.mutation_catalog);
         let index = self.snapshot.indexes[position].clone();
         let bytes = record::encode_index(&IndexCatalog {
             name: index.name,
