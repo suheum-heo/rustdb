@@ -5179,3 +5179,86 @@ No supported-path correctness failure was found. Keep M77's bounded destination
 hint. Next: profile index maintenance during these key-changing growth histories
 before selecting another optimization; do not extend destination search merely
 because the current policy passes this stress matrix.
+## Milestone 79 — index mutation breakdown during growth histories
+
+Baseline: M78 merge `06bafbbd1249f7d9b8aa7dbee8aaaea5dd858418`.
+This milestone adds test-only insertion/deletion/catalog timers and mutation
+counters, plus stable-key controls for the M78 histories. Production behavior,
+page/WAL formats, validation and recovery remain unchanged. No rejected
+experiment is restored.
+
+Both controls use the production M77 destination-reuse policy. One history
+rotates indexed integer keys as in M78; the other preserves each surviving row's
+prior key while applying the same text-width, deletion and refill model. Newly
+appended rows receive the same initial keys in both. These are intentionally
+different workloads, not two implementations of the same request: their time
+difference identifies work associated with key changes, not a shippable speedup.
+Both publish two indexed tables in one editor and reopen after every commit,
+checking independent expected rows, columns, IDs, next IDs, all index postings,
+stable table identities, separate heap ownership and live/free-page separation.
+
+The new timers wrap single-entry `btree::insert`, `btree::delete`, and root-catalog
+cell rewriting inside the editor. They do not claim to measure every bulk-delete
+path. Analysis below isolates the eight update phases (cycles 0–3 and 6–9);
+the four delete/refill phases are included only in whole-history wall totals.
+Stable-key recorded update phases assert zero insert/delete calls. Profiling-off
+runs assert the entire profile remains zero. Timers and counters are compiled
+only for tests, with no production clock sampling introduced.
+
+Formatting, strict all-target Clippy, locked all-target build and locked tests
+pass: **670 passed, zero failures, 74 ignored**, including the doctest. The new
+normal test exercises both models at 48 rows per table. Two unrecorded release
+passes and one recorded pass use 128, 512 and 2,048 rows per table, three
+alternating-order pairs of 12-step histories per size: 648 timed publishes.
+Setup, migration, model preparation, reopen and verification are outside timing.
+All publishes retain normal durable synchronization.
+
+Median sum of 12 publish durations, changing keys / stable keys, milliseconds:
+
+| Rows per table | Pass 1 | Pass 2 |
+| ---: | ---: | ---: |
+| 128 | 146.589 / 148.263 | 161.880 / 158.120 |
+| 512 | 208.649 / 176.622 | 211.496 / 194.920 |
+| 2048 | 351.991 / 295.393 | 341.510 / 284.101 |
+
+Recorded sums over eight update phases, changing-key history only, milliseconds
+(median of three complete histories):
+
+| Rows per table | Apply | Index maintenance | B-tree insert | B-tree delete | Catalog rewrite | Insert calls | Delete calls |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 20.948 | 7.683 | 3.392 | 3.296 | 0.000 | 1792 | 1792 |
+| 512 | 43.988 | 21.988 | 10.271 | 10.313 | 0.000 | 7168 | 7168 |
+| 2048 | 130.234 | 67.441 | 29.325 | 34.178 | 0.000 | 28672 | 28672 |
+
+At 2,048 rows/table, index maintenance is 67.441 ms within 130.234 ms of apply,
+about 51.8%. B-tree insert/delete account for 29.325 and 34.178 ms, with 28,672
+calls each. Root-catalog rewriting and the existing whole-tree-validation timer
+are zero for these update phases. That does not mean node/record validation is
+absent; their existing checks remain in the mutation paths.
+
+The stable-key update phases record 64.314 ms of apply and 1.338 ms of index
+maintenance, with zero B-tree insert/delete calls. Unrecorded update-only totals
+are 279.972 / 221.880 ms in pass 1 and 269.463 / 210.676 ms in pass 2 (changing /
+stable). Recorded update WAL volume is 59,946,868 / 58,983,368 bytes in 14,621 /
+14,386 frames. Changed keys also alter index layout and writes, so this control
+difference is not an exact isolated CPU measurement or an optimization ceiling.
+
+Timers are nested. In particular, `update_relocate` includes index maintenance
+for relocated rows; its changing/stable difference must not be called a heap
+placement gain. Insert/delete intervals sit inside index maintenance, which sits
+inside apply; do not add them together. Per-row clocks/counters add overhead.
+All samples, whole-history totals, update-only totals and ranges are archived.
+Three histories per arm do not establish tail, cold-cache or concurrent behavior.
+
+```sh
+cargo test --locked --lib milestone79_stable_and_changing_key_models
+cargo test --release --locked --lib storage::store::tests::profile_milestone79 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib storage::store::tests::profile_milestone79 -- --ignored --nocapture --exact
+```
+
+Next: inspect and measure leaf decoding, mutation and encoding within single-entry
+B-tree insert/delete before selecting a narrow optimization. Root-catalog writes,
+whole-tree validation and the rejected per-row index-list experiment are not
+supported as priorities by this workload. Preserve every validation and error
+check; do not infer that batching or broader caching is safe from timing alone.
+This milestone ships measurement coverage, not a production speedup.

@@ -78,6 +78,16 @@ pub(crate) struct Profile {
     #[cfg(test)]
     pub update_indexes: Duration,
     #[cfg(test)]
+    pub mutation_insert: Duration,
+    #[cfg(test)]
+    pub mutation_delete: Duration,
+    #[cfg(test)]
+    pub mutation_catalog: Duration,
+    #[cfg(test)]
+    pub mutation_inserts: u64,
+    #[cfg(test)]
+    pub mutation_deletes: u64,
+    #[cfg(test)]
     pub update_finish: Duration,
     #[cfg(test)]
     pub update_compact: Duration,
@@ -310,6 +320,11 @@ thread_local! {
         update_encode: Duration::ZERO,
         update_overwrite: Duration::ZERO,
         update_indexes: Duration::ZERO,
+        mutation_insert: Duration::ZERO,
+        mutation_delete: Duration::ZERO,
+        mutation_catalog: Duration::ZERO,
+        mutation_inserts: 0,
+        mutation_deletes: 0,
         update_finish: Duration::ZERO,
         update_compact: Duration::ZERO,
         update_relocate: Duration::ZERO,
@@ -867,6 +882,15 @@ pub(crate) fn note_relocation(same: bool, same_page: bool) {
         note_u64(|p| &mut p.relocate_same, 1);
     } else {
         note_u64(|p| &mut p.relocate_moved, 1);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn note_index_mutation(insert: bool) {
+    if insert {
+        note_u64(|p| &mut p.mutation_inserts, 1);
+    } else {
+        note_u64(|p| &mut p.mutation_deletes, 1);
     }
 }
 

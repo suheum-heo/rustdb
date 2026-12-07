@@ -1705,6 +1705,105 @@ mod tests {
         }
     }
 
+    fn milestone79_cycles(count: u64, samples: usize) {
+        let _phases = profile::enable();
+        let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
+        let indexes = milestone78_indexes();
+        for sample_number in 0..samples {
+            for stable in if sample_number % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                let file = TempPath::new();
+                let (mut store, _) = Store::open(file.path()).unwrap();
+                profile::set_enabled(false);
+                let mut expected = milestone78_initial(count);
+                store.publish(&expected).unwrap();
+                drop(store);
+                Store::migrate(file.path()).unwrap();
+                let (mut store, _) = Store::open(file.path()).unwrap();
+                store.publish_indexes(&expected, &indexes).unwrap();
+                let table_ids: Vec<_> = expected
+                    .iter()
+                    .map(|t| store.state.tables[&t.name].table_id)
+                    .collect();
+                for cycle in 0..12 {
+                    let previous = expected;
+                    expected = milestone78_next(&previous, cycle, count);
+                    if stable {
+                        for (old, new) in previous.iter().zip(&mut expected) {
+                            let keys: std::collections::HashMap<_, _> = old
+                                .rows
+                                .iter()
+                                .map(|(id, row)| (*id, row[0].clone()))
+                                .collect();
+                            for (id, row) in &mut new.rows {
+                                if let Some(key) = keys.get(id) {
+                                    row[0] = key.clone();
+                                }
+                            }
+                        }
+                    }
+                    profile::reset();
+                    profile::set_enabled(recording);
+                    let start = std::time::Instant::now();
+                    store.publish_indexes(&expected, &indexes).unwrap();
+                    let wall = start.elapsed().as_nanos();
+                    let p = profile::take();
+                    profile::set_enabled(false);
+                    println!(
+                        "milestone79 rows={count} sample={sample_number} cycle={cycle} stable={stable} recording={recording} wall_ns={wall} wal_bytes={} frames={} file_bytes={} free_pages={} cross_page={}",
+                        p.wal_bytes,
+                        p.frames,
+                        fs::metadata(file.path()).unwrap().len(),
+                        store.state.free_ids.len(),
+                        p.relocate_cross_page
+                    );
+                    println!(
+                        "milestone79_phase rows={count} sample={sample_number} cycle={cycle} stable={stable} recording={recording} apply_ns={} indexes_ns={} insert_ns={} delete_ns={} catalog_ns={} insert_calls={} delete_calls={} relocate_ns={} tree_validate_ns={}",
+                        p.apply.as_nanos(),
+                        p.update_indexes.as_nanos(),
+                        p.mutation_insert.as_nanos(),
+                        p.mutation_delete.as_nanos(),
+                        p.mutation_catalog.as_nanos(),
+                        p.mutation_inserts,
+                        p.mutation_deletes,
+                        p.update_relocate.as_nanos(),
+                        p.tree_validate.as_nanos()
+                    );
+                    if recording && stable && cycle % 6 < 4 {
+                        assert_eq!((p.mutation_inserts, p.mutation_deletes), (0, 0));
+                    }
+                    if !recording {
+                        assert_eq!(p, Default::default());
+                    }
+                    drop(store);
+                    let (mut reopened, loaded) = Store::open(file.path()).unwrap();
+                    milestone78_check(&mut reopened, &loaded, &expected);
+                    for (i, table) in expected.iter().enumerate() {
+                        assert_eq!(reopened.state.tables[&table.name].table_id, table_ids[i]);
+                    }
+                    store = reopened;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn milestone79_stable_and_changing_key_models() {
+        milestone79_cycles(48, 1);
+    }
+
+    #[test]
+    #[ignore = "release index mutation phase survey"]
+    fn profile_milestone79() {
+        println!("milestone79 baseline=06bafbbd1249f7d9b8aa7dbee8aaaea5dd858418 durable=true");
+        for count in [128, 512, 2048] {
+            milestone79_cycles(count, 3);
+        }
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(128))]
         #[test]
