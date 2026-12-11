@@ -12,6 +12,30 @@ use crate::error::DbError;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(test)]
+thread_local! { static EXACT_LEAF_CAPACITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+pub(crate) struct ForceExactLeafCapacity(bool);
+#[cfg(test)]
+impl ForceExactLeafCapacity {
+    pub(crate) fn new() -> Self {
+        Self(EXACT_LEAF_CAPACITY.with(|f| f.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for ForceExactLeafCapacity {
+    fn drop(&mut self) {
+        EXACT_LEAF_CAPACITY.with(|f| f.set(self.0));
+    }
+}
+fn insertion_spare() -> usize {
+    #[cfg(test)]
+    if EXACT_LEAF_CAPACITY.with(std::cell::Cell::get) {
+        return 0;
+    }
+    1
+}
+
 pub(crate) type Entry = (i64, u64);
 
 /// Production occupancy. The byte layout fixes the maxima.
@@ -2627,7 +2651,7 @@ fn insert_at(
     }
     let page = store.read_node(id)?;
     if page_type(&page)? == TYPE_INDEX_LEAF {
-        let mut leaf = decode_leaf(&page)?;
+        let mut leaf = decode_leaf_with_spare(&page, insertion_spare())?;
         match leaf
             .entries
             .binary_search_by(|item| cmp_entry(*item, entry))
@@ -3169,6 +3193,8 @@ fn cmp_entry(left: Entry, right: Entry) -> Ordering {
 }
 
 fn encode_leaf(id: u32, leaf: &Leaf) -> Result<Page, DbError> {
+    #[cfg(test)]
+    let _timer = super::profile::Timer::new(|p| &mut p.leaf_encode);
     if leaf.entries.len() > LEAF_MAX {
         return Err(DbError::Internal(
             "leaf exceeds the page capacity".to_string(),
@@ -3188,6 +3214,12 @@ fn encode_leaf(id: u32, leaf: &Leaf) -> Result<Page, DbError> {
 }
 
 fn decode_leaf(page: &Page) -> Result<Leaf, DbError> {
+    decode_leaf_with_spare(page, 0)
+}
+
+fn decode_leaf_with_spare(page: &Page, spare: usize) -> Result<Leaf, DbError> {
+    #[cfg(test)]
+    let _timer = super::profile::Timer::new(|p| &mut p.leaf_decode);
     super::profile::note_leaf_decode();
     let bytes = page.as_slice();
     let id = read_u32(bytes, OFF_ID);
@@ -3198,7 +3230,7 @@ fn decode_leaf(page: &Page) -> Result<Leaf, DbError> {
     if count == 0 || count > LEAF_MAX || read_u16(bytes, LEAF_COUNT + 2) != 0 {
         return Err(corrupt(id));
     }
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = Vec::with_capacity(count + spare);
     for index in 0..count {
         let offset = LEAF_BODY + index * ENTRY_LEN;
         entries.push((read_i64(bytes, offset), read_u64(bytes, offset + 8)));
@@ -3211,6 +3243,8 @@ fn decode_leaf(page: &Page) -> Result<Leaf, DbError> {
 }
 
 fn encode_internal(id: u32, node: &Internal) -> Result<Page, DbError> {
+    #[cfg(test)]
+    let _timer = super::profile::Timer::new(|p| &mut p.internal_encode);
     if node.keys.len() > INTERNAL_MAX || node.children.len() != node.keys.len() + 1 {
         return Err(DbError::Internal(
             "internal node exceeds the page capacity".to_string(),
@@ -3230,6 +3264,8 @@ fn encode_internal(id: u32, node: &Internal) -> Result<Page, DbError> {
 }
 
 fn decode_internal(page: &Page) -> Result<Internal, DbError> {
+    #[cfg(test)]
+    let _timer = super::profile::Timer::new(|p| &mut p.internal_decode);
     let bytes = page.as_slice();
     let id = read_u32(bytes, OFF_ID);
     if page_type(page)? != TYPE_INDEX_INTERNAL
@@ -3406,6 +3442,76 @@ mod tests {
             self.pages.remove(&id);
             self.free.push(id);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn insertion_spare_preserves_pages_and_errors() {
+        for limits in [small(), production()] {
+            let mut fast = Mem::new();
+            let mut old = Mem::new();
+            let mut root = 0;
+            let mut old_root = 0;
+            let entries: Vec<_> = (0..1024u64)
+                .map(|i| (((i * 73) % 11) as i64, i + 1))
+                .collect();
+            for &entry in &entries {
+                root = insert(&mut fast, root, entry.0, entry.1, limits).unwrap();
+                old_root = {
+                    let _guard = ForceExactLeafCapacity::new();
+                    insert(&mut old, old_root, entry.0, entry.1, limits).unwrap()
+                };
+                assert_eq!(root, old_root);
+                assert_eq!(fast.next, old.next);
+                assert_eq!(fast.free, old.free);
+                assert_eq!(fast.pages.len(), old.pages.len());
+                for (id, page) in &fast.pages {
+                    assert_eq!(page.as_slice(), old.pages[id].as_slice());
+                }
+            }
+            for &entry in entries.iter().step_by(3) {
+                let a = insert(&mut fast, root, entry.0, entry.1, limits)
+                    .unwrap_err()
+                    .to_string();
+                let b = {
+                    let _guard = ForceExactLeafCapacity::new();
+                    insert(&mut old, old_root, entry.0, entry.1, limits)
+                        .unwrap_err()
+                        .to_string()
+                };
+                assert_eq!(a, b);
+                root = delete(&mut fast, root, entry.0, entry.1, limits).unwrap();
+                old_root = delete(&mut old, old_root, entry.0, entry.1, limits).unwrap();
+            }
+            assert_eq!(root, old_root);
+            assert_eq!(fast.free, old.free);
+            for (id, page) in &fast.pages {
+                assert_eq!(page.as_slice(), old.pages[id].as_slice());
+            }
+            assert_eq!(
+                validate(&mut fast, root, limits).unwrap(),
+                validate(&mut old, old_root, limits).unwrap()
+            );
+        }
+        for count in 1..=LEAF_MAX {
+            let leaf = Leaf {
+                entries: (1..=count).map(|id| (id as i64, id as u64)).collect(),
+                left: 0,
+                right: 0,
+            };
+            let page = encode_leaf(1, &leaf).unwrap();
+            let mut decoded = decode_leaf_with_spare(&page, 1).unwrap();
+            let ptr = decoded.entries.as_ptr();
+            decoded.entries.push((i64::MAX, u64::MAX));
+            assert_eq!(ptr, decoded.entries.as_ptr());
+            for bad_count in [0, LEAF_MAX + 1, u16::MAX as usize] {
+                let mut bad = page.clone();
+                write_u16(bad.as_mut_slice(), LEAF_COUNT, bad_count as u16);
+                assert_eq!(
+                    decode_leaf_with_spare(&bad, 1).err().unwrap().to_string(),
+                    decode_leaf_with_spare(&bad, 0).err().unwrap().to_string()
+                );
+            }
         }
     }
 

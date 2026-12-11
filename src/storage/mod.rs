@@ -23,6 +23,8 @@ pub(crate) use btree::ForceChainVerify;
 #[cfg(test)]
 pub(crate) use btree::ForceDescentVerify;
 #[cfg(test)]
+pub(crate) use btree::ForceExactLeafCapacity;
+#[cfg(test)]
 pub(crate) use btree::ForceGroupedDelete;
 #[cfg(test)]
 pub(crate) use btree::ForceLatePresence;

@@ -1804,6 +1804,84 @@ mod tests {
         }
     }
 
+    fn milestone80_cycles(count: u64, samples: usize) {
+        let _phases = profile::enable();
+        let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
+        let indexes = milestone78_indexes();
+        for sample_number in 0..samples {
+            for legacy in if sample_number % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                let _guard = legacy.then(crate::storage::ForceExactLeafCapacity::new);
+                let file = TempPath::new();
+                let (mut store, _) = Store::open(file.path()).unwrap();
+                profile::set_enabled(false);
+                let mut expected = milestone78_initial(count);
+                store.publish(&expected).unwrap();
+                drop(store);
+                Store::migrate(file.path()).unwrap();
+                let (mut store, _) = Store::open(file.path()).unwrap();
+                store.publish_indexes(&expected, &indexes).unwrap();
+                let table_ids: Vec<_> = expected
+                    .iter()
+                    .map(|t| store.state.tables[&t.name].table_id)
+                    .collect();
+                for cycle in 0..12 {
+                    expected = milestone78_next(&expected, cycle, count);
+                    profile::reset();
+                    profile::set_enabled(recording);
+                    let start = std::time::Instant::now();
+                    store.publish_indexes(&expected, &indexes).unwrap();
+                    let wall = start.elapsed().as_nanos();
+                    let p = profile::take();
+                    profile::set_enabled(false);
+                    println!(
+                        "milestone80 rows={count} sample={sample_number} cycle={cycle} legacy={legacy} recording={recording} wall_ns={wall} wal_bytes={} frames={} file_bytes={} free_pages={} cross_page={}",
+                        p.wal_bytes,
+                        p.frames,
+                        fs::metadata(file.path()).unwrap().len(),
+                        store.state.free_ids.len(),
+                        p.relocate_cross_page
+                    );
+                    println!(
+                        "milestone80_codec rows={count} sample={sample_number} cycle={cycle} legacy={legacy} recording={recording} leaf_decode_ns={} leaf_encode_ns={} internal_decode_ns={} internal_encode_ns={} insert_ns={} delete_ns={}",
+                        p.leaf_decode.as_nanos(),
+                        p.leaf_encode.as_nanos(),
+                        p.internal_decode.as_nanos(),
+                        p.internal_encode.as_nanos(),
+                        p.mutation_insert.as_nanos(),
+                        p.mutation_delete.as_nanos()
+                    );
+                    if !recording {
+                        assert_eq!(p, Default::default());
+                    }
+                    drop(store);
+                    let (mut reopened, loaded) = Store::open(file.path()).unwrap();
+                    milestone78_check(&mut reopened, &loaded, &expected);
+                    for (i, table) in expected.iter().enumerate() {
+                        assert_eq!(reopened.state.tables[&table.name].table_id, table_ids[i]);
+                    }
+                    store = reopened;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn milestone80_insertion_capacity_histories() {
+        milestone80_cycles(48, 1);
+    }
+    #[test]
+    #[ignore = "release insertion capacity comparison"]
+    fn profile_milestone80() {
+        println!("milestone80 baseline=d8345557a67f4a45efe9b34bf95aecc76d458d65 durable=true");
+        for count in [128, 512, 2048] {
+            milestone80_cycles(count, 3);
+        }
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(128))]
         #[test]

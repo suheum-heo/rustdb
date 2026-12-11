@@ -80,6 +80,15 @@ pub(crate) struct Profile {
     #[cfg(test)]
     pub mutation_insert: Duration,
     #[cfg(test)]
+    pub leaf_decode: Duration,
+    #[cfg(test)]
+    pub leaf_encode: Duration,
+    #[cfg(test)]
+    pub internal_decode: Duration,
+    #[cfg(test)]
+    pub internal_encode: Duration,
+
+    #[cfg(test)]
     pub mutation_delete: Duration,
     #[cfg(test)]
     pub mutation_catalog: Duration,
@@ -321,6 +330,11 @@ thread_local! {
         update_overwrite: Duration::ZERO,
         update_indexes: Duration::ZERO,
         mutation_insert: Duration::ZERO,
+        leaf_decode: Duration::ZERO,
+        leaf_encode: Duration::ZERO,
+        internal_decode: Duration::ZERO,
+        internal_encode: Duration::ZERO,
+
         mutation_delete: Duration::ZERO,
         mutation_catalog: Duration::ZERO,
         mutation_inserts: 0,
