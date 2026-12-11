@@ -5262,3 +5262,92 @@ whole-tree validation and the rejected per-row index-list experiment are not
 supported as priorities by this workload. Preserve every validation and error
 check; do not infer that batching or broader caching is safe from timing alone.
 This milestone ships measurement coverage, not a production speedup.
+## Milestone 80 — insertion leaf capacity and codec investigation (not adopted)
+
+Decision: keep the M79 production baseline. The tested implementation, reference
+switch, codec timers and differential tests are preserved on `feat/milestone-80`,
+commit `ed717f5f6daaa1e19c746458c631bce727024f9e`. This milestone merges only
+the findings. Baseline: `d8345557a67f4a45efe9b34bf95aecc76d458d65`.
+
+Code inspection found that insertion decoded a leaf into a vector with capacity
+equal to its current entry count, then inserted another entry. The candidate
+reserved one additional entry only for that insertion target. Ordinary reads,
+deletions and neighboring-leaf updates retained exact-count capacity. Count,
+type, reserved-byte and other validation stayed in the same decoder; no page
+or WAL layout changed. A test-only guard restored exact capacity. This did not
+revive retained validation leaves, borrowed heap-record bytes, or persistent
+node caching from rejected experiments.
+
+Local validation of the experiment passed formatting, strict all-target Clippy,
+locked all-target build and **672 tests, zero failures, 75 ignored**, including
+the doctest. A differential tree test inserts 1,024 entries under both production
+and small split/merge limits, checking every page byte, root, allocator state and
+free list after each insertion. It compares duplicate errors, deletes every
+third entry, then compares final pages/free lists and validates both trees.
+For each leaf occupancy 1–254, it proves one appended entry does not move the
+candidate vector allocation and compares errors for three malformed counts.
+Existing store/index/recovery tests also pass.
+
+Three release passes use M78's two-table, 12-step mixed-width/key-changing
+histories at 128/512/2,048 rows per table, three alternating pairs each: 648 timed
+publishes. Both arms retain M77 relocation reuse; only insertion vector capacity
+differs. Every commit is followed by reopened model, index, table identity,
+ownership and free-list checks. Two headline passes disable profiling; one pass
+records leaf/internal decoding and encoding plus mutation intervals. Normal
+sync behavior is retained. Setup and reopened checks are outside timing.
+
+Median sum of 12 publish durations, spare capacity / exact capacity, milliseconds:
+
+| Rows per table | Pass 1 | Pass 2 |
+| ---: | ---: | ---: |
+| 128 | 140.312 / 142.158 | 157.552 / 159.156 |
+| 512 | 188.064 / 183.742 | 214.290 / 191.418 |
+| 2048 | 363.470 / 374.320 | 527.539 / 482.628 |
+
+The largest history improves 2.9% in pass 1 but regresses 9.3% in pass 2.
+The 512-row history regresses 2.4% and 11.9%; the 128-row case improves about
+1%. Pass 2 has particularly wide largest-history ranges: candidate 389.918–
+576.623 ms and reference 349.026–640.349 ms. These results neither isolate the
+cause of every difference nor establish a reliable durable gain. Avoiding a
+reallocation alone is insufficient reason to ship this candidate.
+
+Recorded sums over the eight update phases at 2,048 rows/table, milliseconds:
+
+| Interval | Spare capacity | Exact capacity |
+| --- | ---: | ---: |
+| Leaf decode | 19.323 | 18.765 |
+| Leaf encode | 7.807 | 7.560 |
+| Internal decode | 3.554 | 3.426 |
+| Internal encode | 4.140 | 4.015 |
+| B-tree insert | 36.320 | 36.281 |
+| B-tree delete | 44.527 | 44.223 |
+
+The insertion interval is essentially unchanged. Leaf decoding is the larger
+codec interval, but this measurement combines its checks, allocation and entry
+reads and does not identify a safe optimization by itself. Codec timers cover
+calls during the publish, not an exclusive breakdown of one mutation path.
+Intervals are nested; do not sum them. Extra clocks add overhead, so these
+recorded values should not be directly compared to M79's less-instrumented
+mutation intervals or treated as production latency.
+
+Both recorded 2,048-row histories write 70,250,552 WAL bytes in 17,134 frames,
+finish at 9,588,736 database bytes and retain 24 free pages. Smaller sizes also
+match volume/size counts. Physical equivalence is supported by the dedicated
+B-tree page comparison; separately created history fixtures have different
+nonces and are not compared as full file byte strings. Three histories per arm
+do not establish cold-cache, concurrent or tail performance. All raw samples,
+history totals and ranges are archived.
+
+Reproduce on the preserved experiment branch:
+
+```sh
+cargo test --locked --lib insertion_spare_preserves_pages_and_errors
+cargo test --locked --lib milestone80_insertion_capacity_histories
+cargo test --release --locked --lib storage::store::tests::profile_milestone80 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib storage::store::tests::profile_milestone80 -- --ignored --nocapture --exact
+```
+
+Next: distinguish node-access and repeated leaf-decode costs by call site before
+choosing another change. Preserve all validation/error behavior and do not infer
+that a persistent decoded-node cache is safe from aggregate timings. Production
+code and formats remain M79; no speedup is claimed for M80.
