@@ -80,6 +80,10 @@ pub(crate) struct Profile {
     #[cfg(test)]
     pub mutation_insert: Duration,
     #[cfg(test)]
+    pub minimum_time: Duration,
+    #[cfg(test)]
+    pub minimum_reads: u64,
+    #[cfg(test)]
     pub mutation_delete: Duration,
     #[cfg(test)]
     pub mutation_catalog: Duration,
@@ -321,6 +325,8 @@ thread_local! {
         update_overwrite: Duration::ZERO,
         update_indexes: Duration::ZERO,
         mutation_insert: Duration::ZERO,
+        minimum_time: Duration::ZERO,
+        minimum_reads: 0,
         mutation_delete: Duration::ZERO,
         mutation_catalog: Duration::ZERO,
         mutation_inserts: 0,
@@ -885,6 +891,10 @@ pub(crate) fn note_relocation(same: bool, same_page: bool) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn note_minimum_read() {
+    note_u64(|p| &mut p.minimum_reads, 1);
+}
 #[cfg(test)]
 pub(crate) fn note_index_mutation(insert: bool) {
     if insert {

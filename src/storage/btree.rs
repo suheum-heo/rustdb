@@ -3154,8 +3154,44 @@ fn leftmost(store: &mut dyn Nodes, root: u32) -> Result<Entry, DbError> {
     leaf.entries.first().copied().ok_or_else(|| corrupt(id))
 }
 
+#[cfg(test)]
+thread_local! { static FULL_MINIMUM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+pub(crate) struct FullMinimum(bool);
+#[cfg(test)]
+impl FullMinimum {
+    pub(crate) fn new() -> Self {
+        Self(FULL_MINIMUM.with(|f| f.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for FullMinimum {
+    fn drop(&mut self) {
+        FULL_MINIMUM.with(|f| f.set(self.0));
+    }
+}
+
 fn subtree_min(store: &mut dyn Nodes, id: u32) -> Result<Entry, DbError> {
-    leftmost(store, id)
+    #[cfg(test)]
+    let _timer = super::profile::Timer::new(|p| &mut p.minimum_time);
+    let leaf_id = leftmost_leaf(store, id)?;
+    let page = store.read_node(leaf_id)?;
+    #[cfg(test)]
+    {
+        super::profile::note_minimum_read();
+        if FULL_MINIMUM.with(std::cell::Cell::get) {
+            return decode_leaf(&page)?
+                .entries
+                .first()
+                .copied()
+                .ok_or_else(|| corrupt(leaf_id));
+        }
+    }
+    // The shared header checks guarantee a nonempty, bounded leaf. Decoding
+    // the remaining fixed-width pairs performs no further validation.
+    leaf_count(&page)?;
+    let bytes = page.as_slice();
+    Ok((read_i64(bytes, LEAF_BODY), read_u64(bytes, LEAF_BODY + 8)))
 }
 
 fn child_slot(keys: &[Entry], probe: Entry) -> usize {
@@ -3187,8 +3223,7 @@ fn encode_leaf(id: u32, leaf: &Leaf) -> Result<Page, DbError> {
     Ok(page)
 }
 
-fn decode_leaf(page: &Page) -> Result<Leaf, DbError> {
-    super::profile::note_leaf_decode();
+fn leaf_count(page: &Page) -> Result<usize, DbError> {
     let bytes = page.as_slice();
     let id = read_u32(bytes, OFF_ID);
     if page_type(page)? != TYPE_INDEX_LEAF || read_u16(bytes, OFF_SLOTS) != 0 {
@@ -3198,6 +3233,13 @@ fn decode_leaf(page: &Page) -> Result<Leaf, DbError> {
     if count == 0 || count > LEAF_MAX || read_u16(bytes, LEAF_COUNT + 2) != 0 {
         return Err(corrupt(id));
     }
+    Ok(count)
+}
+
+fn decode_leaf(page: &Page) -> Result<Leaf, DbError> {
+    super::profile::note_leaf_decode();
+    let count = leaf_count(page)?;
+    let bytes = page.as_slice();
     let mut entries = Vec::with_capacity(count);
     for index in 0..count {
         let offset = LEAF_BODY + index * ENTRY_LEN;
@@ -3406,6 +3448,39 @@ mod tests {
             self.pages.remove(&id);
             self.free.push(id);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn minimum_matches_full_decode_for_every_occupancy_and_bad_headers() {
+        let mut store = Mem::new();
+        for count in 1..=LEAF_MAX {
+            let leaf = Leaf {
+                entries: (0..count)
+                    .map(|i| (i64::MIN + i as i64, u64::MAX - i as u64))
+                    .collect(),
+                left: 0,
+                right: 0,
+            };
+            let page = encode_leaf(1, &leaf).unwrap();
+            for (offset, value) in [
+                (LEAF_COUNT, count as u16),
+                (LEAF_COUNT, 0),
+                (LEAF_COUNT, 255),
+                (LEAF_COUNT + 2, 1),
+                (OFF_SLOTS, 1),
+                (OFF_TYPE, 0),
+            ] {
+                let mut input = page.clone();
+                write_u16(input.as_mut_slice(), offset, value);
+                store.pages.insert(1, input);
+                let actual = subtree_min(&mut store, 1).map_err(|e| e.to_string());
+                let expected = leftmost(&mut store, 1).map_err(|e| e.to_string());
+                assert_eq!(actual, expected);
+                if offset == LEAF_COUNT && value == count as u16 {
+                    assert_eq!(actual.unwrap(), leaf.entries[0]);
+                }
+            }
         }
     }
 
