@@ -5351,3 +5351,59 @@ Next: distinguish node-access and repeated leaf-decode costs by call site before
 choosing another change. Preserve all validation/error behavior and do not infer
 that a persistent decoded-node cache is safe from aggregate timings. Production
 code and formats remain M79; no speedup is claimed for M80.
+
+## Milestone 81 — read only the first posting for subtree minima
+
+Baseline `16a3ba10bfec0ccf7dda0be4762274f963bfbe1a`. When insert/delete
+maintenance asks for a subtree minimum, the existing leftmost descent and
+terminal page read still run in order. The shared leaf header check validates
+page type, slots, nonzero bounded count and reserved bytes. The minimum now
+reads the first fixed-width pair directly. The old loop only materialized the
+remaining pairs and sibling fields. It performed no additional validation.
+Full decoding elsewhere, page/WAL formats and recovery ordering are unchanged.
+
+The recorded 2,048-row histories made 60,984 terminal minimum reads per
+median history in both arms. Full leaf decodes fell from 136,988 to 76,004.
+The minimum interval, including descent and node access, fell from 18.475 to
+10.898 ms. These test-only counters attribute work to subtree minima. They
+do not count unique pages or isolate disk I/O. Insert and delete intervals
+include this work and must not be added to it. Both arms recorded 17,134 WAL
+frames and 70,250,552 bytes. Per-call recording adds overhead.
+
+The M78 two-table histories use M77 placement in both arms. A test switch
+restores full terminal leaf decoding. Each pass alternates five pairs of
+12-publish histories, retaining normal sync and checking both tables, indexes,
+IDs, heap ownership and free lists after every reopen. Setup and reopened
+checks are outside timing. Median sums of 12 durable publishes in ms follow,
+direct / full decode, with recording disabled.
+
+| Rows per table | Pass 1 | Pass 2 |
+| ---: | ---: | ---: |
+| 128 | 170.71 / 171.86 | 157.54 / 161.96 |
+| 512 | 198.07 / 203.88 | 201.67 / 200.24 |
+| 2,048 | 335.43 / 341.65 | 342.47 / 342.06 |
+| 4,096 | 553.57 / 586.59 | 560.00 / 584.57 |
+
+The first three sizes had two unrecorded passes and one recorded pass.
+The 4,096-row extension had two unrecorded passes. The 1,320 completed
+timed publishes exclude an initial 8,192-row attempt that exceeded the
+existing per-commit page limit. The larger completed case improved 5.6%
+and 4.2%. Smaller results are mixed, including a 0.7% regression at 512
+in pass 2. Five histories per arm do not establish tail or concurrent gains.
+
+The differential test compares all 254 valid occupancies and malformed
+headers with the original lookup. Identical seeded copies also compare
+database and WAL bytes before reopen and recovered database bytes at six
+injected commit boundaries. Both paths exercise minimum reads and reopen
+against independent row and index models. These are simulated failures.
+Local locked tests passed 672 with 76 ignored, alongside formatting, strict
+Clippy and all-target build. The final large fixture size was verified in
+release mode after the full suite. The measured reduction in decoding,
+larger-history gains and recovery equivalence support this change.
+
+```sh
+cargo test --locked --lib minimum_
+cargo test --release --locked --lib storage::store::tests::profile_milestone81 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib storage::store::tests::profile_milestone81 -- --ignored --nocapture --exact
+cargo test --release --locked --lib storage::store::tests::profile_milestone81_large -- --ignored --nocapture --exact
+```

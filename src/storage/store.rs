@@ -1589,6 +1589,15 @@ mod tests {
     }
 
     fn milestone78_cycles(count: u64, samples: usize) {
+        compare_histories(count, samples, false);
+    }
+
+    fn compare_histories(count: u64, samples: usize, minimum: bool) {
+        let label = if minimum {
+            "milestone81"
+        } else {
+            "milestone78"
+        };
         let _phases = profile::enable();
         let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
         let indexes = milestone78_indexes();
@@ -1598,7 +1607,9 @@ mod tests {
             } else {
                 [true, false]
             } {
-                let _guard = legacy.then(crate::storage::ForceFreshRelocationPage::new);
+                let _guard =
+                    (legacy && !minimum).then(crate::storage::ForceFreshRelocationPage::new);
+                let _full = (legacy && minimum).then(btree::FullMinimum::new);
                 let file = TempPath::new();
                 let (mut store, _) = Store::open(file.path()).unwrap();
                 profile::set_enabled(false);
@@ -1622,13 +1633,23 @@ mod tests {
                     let p = profile::take();
                     profile::set_enabled(false);
                     println!(
-                        "milestone78 rows={count} sample={sample_number} cycle={cycle} legacy={legacy} recording={recording} wall_ns={wall} wal_bytes={} frames={} file_bytes={} free_pages={} cross_page={}",
+                        "{label} rows={count} sample={sample_number} cycle={cycle} legacy={legacy} recording={recording} wall_ns={wall} wal_bytes={} frames={} file_bytes={} free_pages={} cross_page={}",
                         p.wal_bytes,
                         p.frames,
                         fs::metadata(file.path()).unwrap().len(),
                         store.state.free_ids.len(),
                         p.relocate_cross_page
                     );
+                    if minimum {
+                        println!(
+                            "minimum81 rows={count} sample={sample_number} cycle={cycle} legacy={legacy} minimum_ns={} minimum_reads={} full_decodes={} insert_ns={} delete_ns={}",
+                            p.minimum_time.as_nanos(),
+                            p.minimum_reads,
+                            p.leaf_decodes,
+                            p.mutation_insert.as_nanos(),
+                            p.mutation_delete.as_nanos()
+                        );
+                    }
                     if !recording {
                         assert_eq!(p, Default::default());
                     }
@@ -1641,6 +1662,73 @@ mod tests {
                     store = reopened;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn minimum_preserves_indexed_growth_wal_and_recovery() {
+        let base = TempPath::new();
+        let before = milestone78_initial(512);
+        let indexes = milestone78_indexes();
+        let (mut store, _) = Store::open(base.path()).unwrap();
+        store.publish(&before).unwrap();
+        drop(store);
+        Store::migrate(base.path()).unwrap();
+        let (mut store, _) = Store::open(base.path()).unwrap();
+        store.publish_indexes(&before, &indexes).unwrap();
+        drop(store);
+        let after = milestone78_next(&before, 1, 512);
+        let _phases = profile::enable();
+        for inject in [
+            Inject::BeforeLogSync,
+            Inject::CommitSyncFailed,
+            Inject::AfterLogSync,
+            Inject::DuringCheckpoint(1),
+            Inject::AfterDbSync,
+            Inject::BeforeLogClear,
+        ] {
+            let run = |legacy: bool| {
+                let _guard = legacy.then(btree::FullMinimum::new);
+                let file = TempPath::new();
+                fs::copy(base.path(), file.path()).unwrap();
+                let (mut store, _) = Store::open(file.path()).unwrap();
+                store.set_inject(inject);
+                profile::reset();
+                store.publish_indexes(&after, &indexes).unwrap_err();
+                assert!(profile::take().minimum_reads > 0);
+                let db = fs::read(file.path()).unwrap();
+                let log = fs::read(wal::path_for(file.path())).unwrap();
+                drop(store);
+                let (mut reopened, loaded) = Store::open(file.path()).unwrap();
+                milestone78_check(
+                    &mut reopened,
+                    &loaded,
+                    if inject == Inject::BeforeLogSync {
+                        &before
+                    } else {
+                        &after
+                    },
+                );
+                assert_eq!(fs::metadata(wal::path_for(file.path())).unwrap().len(), 0);
+                (db, log, fs::read(file.path()).unwrap())
+            };
+            let a = run(false);
+            let b = run(true);
+            assert!(a == b, "different database or WAL bytes at {inject:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "release large subtree minimum comparison"]
+    fn profile_milestone81_large() {
+        compare_histories(4096, 5, true);
+    }
+
+    #[test]
+    #[ignore = "release subtree minimum comparison"]
+    fn profile_milestone81() {
+        for count in [128, 512, 2048] {
+            compare_histories(count, 5, true);
         }
     }
 
