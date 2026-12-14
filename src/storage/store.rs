@@ -1589,14 +1589,21 @@ mod tests {
     }
 
     fn milestone78_cycles(count: u64, samples: usize) {
-        compare_histories(count, samples, false);
+        compare_histories(count, samples, History::Placement);
     }
 
-    fn compare_histories(count: u64, samples: usize, minimum: bool) {
-        let label = if minimum {
-            "milestone81"
-        } else {
-            "milestone78"
+    #[derive(Clone, Copy, PartialEq)]
+    enum History {
+        Placement,
+        Decode,
+        Reread,
+    }
+
+    fn compare_histories(count: u64, samples: usize, mode: History) {
+        let label = match mode {
+            History::Placement => "milestone78",
+            History::Decode => "milestone81",
+            History::Reread => "milestone82",
         };
         let _phases = profile::enable();
         let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
@@ -1607,9 +1614,11 @@ mod tests {
             } else {
                 [true, false]
             } {
-                let _guard =
-                    (legacy && !minimum).then(crate::storage::ForceFreshRelocationPage::new);
-                let _full = (legacy && minimum).then(btree::FullMinimum::new);
+                let _guard = (legacy && mode == History::Placement)
+                    .then(crate::storage::ForceFreshRelocationPage::new);
+                let _full = (legacy && mode == History::Decode).then(btree::FullMinimum::new);
+                let _reread = (legacy && mode == History::Reread || mode == History::Decode)
+                    .then(btree::RereadMinimum::new);
                 let file = TempPath::new();
                 let (mut store, _) = Store::open(file.path()).unwrap();
                 profile::set_enabled(false);
@@ -1640,7 +1649,7 @@ mod tests {
                         store.state.free_ids.len(),
                         p.relocate_cross_page
                     );
-                    if minimum {
+                    if mode != History::Placement {
                         println!(
                             "minimum81 rows={count} sample={sample_number} cycle={cycle} legacy={legacy} minimum_ns={} minimum_reads={} full_decodes={} insert_ns={} delete_ns={}",
                             p.minimum_time.as_nanos(),
@@ -1667,6 +1676,23 @@ mod tests {
 
     #[test]
     fn minimum_preserves_indexed_growth_wal_and_recovery() {
+        check_minimum_recovery(false);
+    }
+
+    #[test]
+    fn minimum_single_read_preserves_wal_and_recovery() {
+        check_minimum_recovery(true);
+    }
+
+    #[test]
+    #[ignore = "release terminal leaf read comparison"]
+    fn profile_milestone82() {
+        for count in [128, 512, 2048, 4096] {
+            compare_histories(count, 5, History::Reread);
+        }
+    }
+
+    fn check_minimum_recovery(reread: bool) {
         let base = TempPath::new();
         let before = milestone78_initial(512);
         let indexes = milestone78_indexes();
@@ -1688,7 +1714,8 @@ mod tests {
             Inject::BeforeLogClear,
         ] {
             let run = |legacy: bool| {
-                let _guard = legacy.then(btree::FullMinimum::new);
+                let _guard = (legacy && !reread).then(btree::FullMinimum::new);
+                let _reread = (legacy && reread).then(btree::RereadMinimum::new);
                 let file = TempPath::new();
                 fs::copy(base.path(), file.path()).unwrap();
                 let (mut store, _) = Store::open(file.path()).unwrap();
@@ -1721,14 +1748,14 @@ mod tests {
     #[test]
     #[ignore = "release large subtree minimum comparison"]
     fn profile_milestone81_large() {
-        compare_histories(4096, 5, true);
+        compare_histories(4096, 5, History::Decode);
     }
 
     #[test]
     #[ignore = "release subtree minimum comparison"]
     fn profile_milestone81() {
         for count in [128, 512, 2048] {
-            compare_histories(count, 5, true);
+            compare_histories(count, 5, History::Decode);
         }
     }
 

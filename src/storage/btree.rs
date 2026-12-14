@@ -3115,6 +3115,14 @@ fn rightmost_leaf(store: &mut dyn Nodes, root: u32) -> Result<u32, DbError> {
 }
 
 fn leftmost_leaf(store: &mut dyn Nodes, root: u32) -> Result<u32, DbError> {
+    descend_left(store, root, |id, _| Ok(id))
+}
+
+fn descend_left<T>(
+    store: &mut dyn Nodes,
+    root: u32,
+    finish: impl FnOnce(u32, &Page) -> Result<T, DbError>,
+) -> Result<T, DbError> {
     let mut id = root;
     for _ in 0..64 {
         #[cfg(test)]
@@ -3123,7 +3131,7 @@ fn leftmost_leaf(store: &mut dyn Nodes, root: u32) -> Result<u32, DbError> {
         }
         let page = store.read_node(id)?;
         if page_type(&page)? == TYPE_INDEX_LEAF {
-            return Ok(id);
+            return finish(id, &page);
         }
         id = decode_internal(&page)?.children[0];
     }
@@ -3171,25 +3179,51 @@ impl Drop for FullMinimum {
     }
 }
 
+#[cfg(test)]
+thread_local! { static REREAD_MINIMUM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+pub(crate) struct RereadMinimum(bool);
+#[cfg(test)]
+impl RereadMinimum {
+    pub(crate) fn new() -> Self {
+        Self(REREAD_MINIMUM.with(|f| f.replace(true)))
+    }
+}
+#[cfg(test)]
+impl Drop for RereadMinimum {
+    fn drop(&mut self) {
+        REREAD_MINIMUM.with(|f| f.set(self.0));
+    }
+}
+
 fn subtree_min(store: &mut dyn Nodes, id: u32) -> Result<Entry, DbError> {
     #[cfg(test)]
     let _timer = super::profile::Timer::new(|p| &mut p.minimum_time);
-    let leaf_id = leftmost_leaf(store, id)?;
-    let page = store.read_node(leaf_id)?;
     #[cfg(test)]
-    {
-        super::profile::note_minimum_read();
+    if REREAD_MINIMUM.with(std::cell::Cell::get) || FULL_MINIMUM.with(std::cell::Cell::get) {
+        let leaf_id = leftmost_leaf(store, id)?;
+        let page = store.read_node(leaf_id)?;
         if FULL_MINIMUM.with(std::cell::Cell::get) {
+            super::profile::note_minimum_read();
             return decode_leaf(&page)?
                 .entries
                 .first()
                 .copied()
                 .ok_or_else(|| corrupt(leaf_id));
         }
+        return minimum_entry(&page);
     }
+    // The descent already owns the terminal page. Nothing mutates it before
+    // the minimum is read, so avoid cloning it again through Nodes.
+    descend_left(store, id, |_, page| minimum_entry(page))
+}
+
+fn minimum_entry(page: &Page) -> Result<Entry, DbError> {
+    #[cfg(test)]
+    super::profile::note_minimum_read();
     // The shared header checks guarantee a nonempty, bounded leaf. Decoding
     // the remaining fixed-width pairs performs no further validation.
-    leaf_count(&page)?;
+    leaf_count(page)?;
     let bytes = page.as_slice();
     Ok((read_i64(bytes, LEAF_BODY), read_u64(bytes, LEAF_BODY + 8)))
 }
@@ -3449,6 +3483,50 @@ mod tests {
             self.free.push(id);
             Ok(())
         }
+    }
+
+    #[test]
+    fn minimum_reads_each_level_once() {
+        struct Trace(Mem, Vec<u32>);
+        impl Nodes for Trace {
+            fn read_node(&mut self, id: u32) -> Result<Page, DbError> {
+                self.1.push(id);
+                self.0.read_node(id)
+            }
+            fn write_node(&mut self, _: u32, _: Page) -> Result<(), DbError> {
+                unreachable!()
+            }
+            fn alloc_node(&mut self) -> Result<u32, DbError> {
+                unreachable!()
+            }
+            fn free_node(&mut self, _: u32) -> Result<(), DbError> {
+                unreachable!()
+            }
+        }
+        let mut tree = Mem::new();
+        let mut root = 0;
+        for id in 1..=128 {
+            root = insert(&mut tree, root, id as i64, id, small()).unwrap();
+        }
+        let mut trace = Trace(tree, Vec::new());
+        assert_eq!(subtree_min(&mut trace, root).unwrap(), (1, 1));
+        let mut path = std::mem::take(&mut trace.1);
+        assert!(path.len() >= 3);
+        assert_eq!(path.iter().collect::<HashSet<_>>().len(), path.len());
+        let leaf = *path.last().unwrap();
+        {
+            let _guard = RereadMinimum::new();
+            assert_eq!(subtree_min(&mut trace, root).unwrap(), (1, 1));
+        }
+        path.push(leaf);
+        assert_eq!(trace.1, path);
+        trace.0.pages.remove(&leaf);
+        let actual = subtree_min(&mut trace, root).unwrap_err().to_string();
+        let _guard = RereadMinimum::new();
+        assert_eq!(
+            actual,
+            subtree_min(&mut trace, root).unwrap_err().to_string()
+        );
     }
 
     #[test]
