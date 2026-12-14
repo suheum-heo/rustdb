@@ -95,6 +95,9 @@ pub(crate) struct Profile {
     pub delete_rebalance: Duration,
     #[cfg(test)]
     pub delete_parent: Duration,
+    pub delete_publish: Duration,
+    pub delete_encode: Duration,
+    pub delete_minimum: Duration,
     #[cfg(test)]
     pub single_borrows: u64,
     #[cfg(test)]
@@ -350,6 +353,9 @@ thread_local! {
         delete_write: Duration::ZERO,
         delete_rebalance: Duration::ZERO,
         delete_parent: Duration::ZERO,
+delete_publish: Duration::ZERO,
+delete_encode: Duration::ZERO,
+delete_minimum: Duration::ZERO,
         single_borrows: 0,
         single_merges: 0,
         single_internal_repairs: 0,

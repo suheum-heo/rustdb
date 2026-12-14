@@ -5533,3 +5533,49 @@ the history. Recording adds substantial overhead and the smaller tree
 varied considerably between passes. These results establish no speedup.
 All instrumentation is test-only. Production logic, page and WAL formats
 and recovery are unchanged.
+
+## Milestone 84 — Skip unchanged parents during single-entry deletion
+
+On a normal child return, the only possible local edit is to the
+separator for a non-leftmost child. Compare the entire (key, row ID)
+pair. Skip encoding and writing if it matches or the child is leftmost.
+Still read and propagate the validated subtree minimum. After repair,
+always write the surviving parent. Fault injection covers a skipped
+write, a required duplicate-key separator write and a failed minimum
+read. An unchanged parent can stay out of the dirty set, so frame counts
+may differ. Page layout, WAL format and recovery rules are unchanged.
+
+### Release results
+
+Use the M83 commands and histories above. Compare the original unconditional
+write on 81ab9b2 with the same extra test timers against the selective path.
+Run five pairs with recording disabled, alternating which binary starts
+(candidate first in pairs 1, 3 and 5). Values are medians of five run
+medians in ms. Each run has five samples per tree size and three histories
+per store variant. Store times cover the eight updates only.
+
+| Workload | Before | After | Faster pairs |
+|---|---:|---:|---:|
+| Tree 4,096 | 2.49 | 2.39 | 4/5 |
+| Tree 65,536 | 65.53 | 57.72 | 5/5 |
+| Store 512 changing | 145.21 | 155.18 | 1/5 |
+| Store 512 stable | 144.39 | 148.22 | 1/5 |
+| Store 2,048 changing | 282.19 | 269.68 | 3/5 |
+| Store 2,048 stable | 219.87 | 220.14 | 2/5 |
+| Store 4,096 changing | 459.44 | 454.53 | 4/5 |
+| Store 4,096 stable | 347.96 | 342.59 | 2/5 |
+
+The 49,152-delete loop took 11.9% less time with non-overlapping run
+medians (63.62–66.60 vs 56.33–59.24 ms). Store results are mixed.
+The 512-row changing median rose 6.9%. Its stable control also slowed
+in four pairs despite no update-time index mutations. A small-store
+regression remains possible. The decision rests on the repeatable
+large-tree benefit and avoiding redundant work.
+
+One recorded pass per binary split parent time into minimum lookup,
+encoding and node write. On the large tree these medians moved from
+29.15/8.07/3.93 to 37.63/0.51/0.44 ms. Recorded loop time increased
+from 100.10 to 114.83 ms. Timers add overhead and their invocation
+counts differ between paths. On the 4,096-row changing store the same
+stages moved from 13.57/4.60/2.58 to 13.15/1.63/0.63 ms. These are
+nested diagnostics. Use the recording-disabled pairs for elapsed time.

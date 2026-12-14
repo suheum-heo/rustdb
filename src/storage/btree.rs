@@ -2729,6 +2729,34 @@ fn split_internal(
     })
 }
 
+// The leftmost minimum still propagates to higher ancestors even if
+// this page has no separator to update. Keep the validated lookup.
+fn finish_delete_parent(
+    store: &mut dyn Nodes,
+    id: u32,
+    node: &Internal,
+    changed: bool,
+) -> Result<Entry, DbError> {
+    #[cfg(test)]
+    let _parent = super::profile::Timer::new(|p| &mut p.delete_parent);
+    #[cfg(test)]
+    let _lookup = super::profile::Timer::new(|p| &mut p.delete_minimum);
+    let own = subtree_min(store, node.children[0])?;
+    #[cfg(test)]
+    drop(_lookup);
+    if changed {
+        #[cfg(test)]
+        let _encode = super::profile::Timer::new(|p| &mut p.delete_encode);
+        let encoded = encode_internal(id, node)?;
+        #[cfg(test)]
+        drop(_encode);
+        #[cfg(test)]
+        let _publish = super::profile::Timer::new(|p| &mut p.delete_publish);
+        store.write_node(id, encoded)?;
+    }
+    Ok(own)
+}
+
 fn delete_at(
     store: &mut dyn Nodes,
     id: u32,
@@ -2789,13 +2817,13 @@ fn delete_at(
             "a non-root index node lost every child".to_string(),
         )),
         Removed::Present { minimum } => {
-            if child_index > 0 {
+            // No structural repair here. Only a non-leftmost child's
+            // full (key, row ID) separator can change this page.
+            let changed = child_index > 0 && node.keys[child_index - 1] != minimum;
+            if changed {
                 node.keys[child_index - 1] = minimum;
             }
-            #[cfg(test)]
-            let _parent = super::profile::Timer::new(|p| &mut p.delete_parent);
-            let own = subtree_min(store, node.children[0])?;
-            store.write_node(id, encode_internal(id, &node)?)?;
+            let own = finish_delete_parent(store, id, &node, changed)?;
             Ok(Removed::Present { minimum: own })
         }
         Removed::Underfull { minimum } => {
@@ -2808,11 +2836,8 @@ fn delete_at(
                     child: node.children[0],
                 });
             }
-            #[cfg(test)]
-            let _parent = super::profile::Timer::new(|p| &mut p.delete_parent);
-            let own = subtree_min(store, node.children[0])?;
+            let own = finish_delete_parent(store, id, &node, true)?;
             let under = !is_root && node.keys.len() < limits.internal_min;
-            store.write_node(id, encode_internal(id, &node)?)?;
             if under {
                 Ok(Removed::Underfull { minimum: own })
             } else {
@@ -3546,12 +3571,15 @@ mod tests {
                 assert_eq!(p, Default::default());
             }
             println!(
-                "\nm83_tree rows={n} sample={sample} wall_ns={wall} decode={} search={} write={} rebalance={} parent={} borrows={} merges={} internal={}",
+                "\nm83_tree rows={n} sample={sample} wall_ns={wall} decode={} search={} write={} rebalance={} parent={} minimum={} encode={} publish={} borrows={} merges={} internal={}",
                 p.delete_decode.as_nanos(),
                 p.delete_search.as_nanos(),
                 p.delete_write.as_nanos(),
                 p.delete_rebalance.as_nanos(),
                 p.delete_parent.as_nanos(),
+                p.delete_minimum.as_nanos(),
+                p.delete_encode.as_nanos(),
+                p.delete_publish.as_nanos(),
                 p.single_borrows,
                 p.single_merges,
                 p.single_internal_repairs
@@ -5247,6 +5275,35 @@ mod tests {
         .err()
         .expect("oversized internal node");
         assert!(error.to_string().contains("capacity"), "{error}");
+    }
+
+    #[test]
+    fn single_delete_writes_only_changed_duplicate_separators() {
+        let entries: Vec<_> = (1..=6).map(|id| (7, id)).collect();
+        let (mut base, root) = fill(small(), &entries);
+        let runs = leaf_runs(&mut base, root);
+        assert_eq!(runs.len(), 2);
+        let right = &runs[1].entries;
+        assert!(right.len() > small().leaf_min);
+        let probe = |fail_read_after_leaf| Faulty {
+            inner: base.clone(),
+            fail_alloc: false,
+            fail_leaf: false,
+            fail_internal: true,
+            fail_free: false,
+            fail_read_after_leaf,
+            leaf_writes: 0,
+        };
+        let mut store = probe(false);
+        assert_eq!(delete(&mut store, root, 7, 6, small()).unwrap(), root);
+        assert_eq!(
+            validate(&mut store.inner, root, small()).unwrap(),
+            entries[..5]
+        );
+        let error = delete(&mut probe(false), root, 7, right[0].1, small()).unwrap_err();
+        assert!(error.to_string().contains("internal write"), "{error}");
+        let error = delete(&mut probe(true), root, 7, 6, small()).unwrap_err();
+        assert!(error.to_string().contains("corrupt"), "{error}");
     }
 
     struct Faulty {

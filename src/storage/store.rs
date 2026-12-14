@@ -1861,7 +1861,7 @@ mod tests {
                         p.tree_validate.as_nanos()
                     );
                     println!(
-                        "m83_store rows={count} sample={sample_number} cycle={cycle} stable={stable} wall_ns={wall} calls={} delete={} decode={} search={} write={} rebalance={} parent={} borrows={} merges={} internal={}",
+                        "m83_store rows={count} sample={sample_number} cycle={cycle} stable={stable} wall_ns={wall} calls={} delete={} decode={} search={} write={} rebalance={} parent={} minimum={} encode={} publish={} borrows={} merges={} internal={}",
                         p.mutation_deletes,
                         p.mutation_delete.as_nanos(),
                         p.delete_decode.as_nanos(),
@@ -1869,6 +1869,9 @@ mod tests {
                         p.delete_write.as_nanos(),
                         p.delete_rebalance.as_nanos(),
                         p.delete_parent.as_nanos(),
+                        p.delete_minimum.as_nanos(),
+                        p.delete_encode.as_nanos(),
+                        p.delete_publish.as_nanos(),
                         p.single_borrows,
                         p.single_merges,
                         p.single_internal_repairs
