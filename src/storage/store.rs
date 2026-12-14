@@ -1794,8 +1794,16 @@ mod tests {
     }
 
     fn milestone79_cycles(count: u64, samples: usize) {
-        let _phases = profile::enable();
         let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
+        indexed_cycles(count, samples, recording, false);
+    }
+
+    fn indexed_cycles(count: u64, samples: usize, recording: bool, detailed: bool) {
+        let _phases = profile::enable();
+        if detailed {
+            assert!(!profile::sync_suspended());
+        }
+        let mut saw_relocation = false;
         let indexes = milestone78_indexes();
         for sample_number in 0..samples {
             for stable in if sample_number % 2 == 0 {
@@ -1876,6 +1884,38 @@ mod tests {
                         p.single_merges,
                         p.single_internal_repairs
                     );
+                    if detailed {
+                        let heap = p.relocate_delete
+                            + p.relocate_place
+                            + p.relocate_links
+                            + p.relocate_free;
+                        assert!(heap + p.relocate_indexes <= p.update_relocate);
+                        assert!(p.relocate_cross_page <= p.relocate_moved);
+                        saw_relocation |= p.relocate_same + p.relocate_moved > 0;
+                        println!(
+                            "m87 rows={count} sample={sample_number} cycle={cycle} stable={stable} wall={wall} same={} moved={} cross={} frames={} bytes={} apply={} update_indexes={} update_relocate={} relocate_delete={} relocate_place={} relocate_links={} relocate_free={} relocate_indexes={} wal_encode={} wal_write={} wal_sync={} db_write={} db_sync={} wal_clear={} page_seal={}",
+                            p.relocate_same,
+                            p.relocate_moved,
+                            p.relocate_cross_page,
+                            p.frames,
+                            p.wal_bytes,
+                            p.apply.as_nanos(),
+                            p.update_indexes.as_nanos(),
+                            p.update_relocate.as_nanos(),
+                            p.relocate_delete.as_nanos(),
+                            p.relocate_place.as_nanos(),
+                            p.relocate_links.as_nanos(),
+                            p.relocate_free.as_nanos(),
+                            p.relocate_indexes.as_nanos(),
+                            p.wal_encode.as_nanos(),
+                            p.wal_write.as_nanos(),
+                            p.wal_sync.as_nanos(),
+                            p.db_write.as_nanos(),
+                            p.db_sync.as_nanos(),
+                            p.wal_clear.as_nanos(),
+                            p.page_seal.as_nanos()
+                        );
+                    }
                     if recording && stable && cycle % 6 < 4 {
                         assert_eq!((p.mutation_inserts, p.mutation_deletes), (0, 0));
                     }
@@ -1892,6 +1932,21 @@ mod tests {
                 }
             }
         }
+        if detailed && recording {
+            assert!(saw_relocation);
+        }
+    }
+
+    #[test]
+    fn relocation_profile_covers_durable_indexed_updates() {
+        indexed_cycles(48, 1, true, true);
+    }
+
+    #[test]
+    #[ignore = "durable relocation and checkpoint timing across paired indexed histories"]
+    fn profile_milestone87() {
+        let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
+        indexed_cycles(2048, 8, recording, true);
     }
 
     #[test]

@@ -5682,3 +5682,67 @@ saved two WAL frames each (8,200 bytes). At 2,048 rows frames fell from
 counts matched. File sizes, free-page counts and cross-page relocation
 counts matched throughout. Unchanged parents can stay out of the dirty
 set. Recovery follows the same protocol.
+
+## Milestone 87 — Separate relocation, index maintenance and checkpoint time
+
+The relocation timer includes index maintenance after installing the row.
+A nested timer now isolates that call. All added measurements and tests
+are test-only. No production code, format, durability or recovery changes.
+
+### Reproduction
+
+Run the M79 two-table indexed history at 2,048 rows per table with eight
+pairs per pass. Alternate stable and changing key order within the pass.
+Run the following in order off, on, on, off. All syncs remain enabled.
+
+```sh
+RUSTDB_PROFILE_ENABLED=0 cargo test --release --locked --lib profile_milestone87 -- --ignored --nocapture --test-threads=1
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib profile_milestone87 -- --ignored --nocapture --test-threads=1
+```
+
+Each of 64 histories reopens and checks the model, indexes, table IDs and
+page ownership after 12 publications. Sum the eight updates per history,
+excluding subset deletes and refills. The ordinary test runs a smaller
+recorded pair, requires relocation and checks nested timing bounds.
+The release tests also check that disabled counters stay zero.
+
+### Results
+
+Medians in ms over 16 histories per key mode per recording setting.
+With recording off, changing keys took 271.33 (262.27–341.82) and stable
+keys 219.44 (210.02–338.77). Use recorded times only for attribution.
+Stages are nested. Compute totals per history before taking medians.
+
+| Recorded interval | Changing | Stable |
+|---|---:|---:|
+| Wall | 315.00 | 236.03 |
+| Apply including page sealing | 139.70 | 69.68 |
+| All index maintenance within apply | 69.08 | 1.38 |
+| Relocation including index work | 57.01 | 23.42 |
+| Index call within relocation | 34.64 | 1.81 |
+| Heap deletion, placement, links and free checks combined | 19.30 | 18.40 |
+| Checkpoint stages combined | 170.11 | 165.66 |
+| WAL encoding | 31.88 | 30.48 |
+| WAL write | 6.00 | 6.00 |
+| WAL sync | 34.79 | 32.12 |
+| Database write | 31.88 | 32.17 |
+| Database sync | 33.64 | 31.77 |
+| WAL clear including truncate and sync | 31.89 | 32.20 |
+
+The outer index-call timer includes instrumentation overhead around the
+inner maintenance timer. Stable keys still require comparisons. Both
+modes had median counts of 8,036 same-slot replacements and 9,712 moves
+including 6,466 cross-page moves. Median frame counts were 14,621 and
+14,386 respectively.
+
+Sort recorded histories by wall time within each mode. For changing keys,
+the fastest four vs slowest four had median walls of 298.33 vs 399.99 ms.
+Apply rose from 137.15 to 185.51 and checkpoint stages from 159.78 to
+213.17. Heap relocation rose from 18.47 to 24.16. Database writes rose
+from 27.31 to 53.97. With stable keys, database writes rose from 26.21
+to 37.35 while heap relocation moved from 18.32 to 19.21.
+
+These groups describe variation within one build. They cannot establish
+why M85 varied relative to M84. The next experiment should measure
+contiguous dirty-page runs and the cost of seeking before every database
+page write. Preserve checkpoint ordering, failure boundaries and syncs.
