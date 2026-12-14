@@ -5625,3 +5625,60 @@ stable keys slowed, while at 4,096 both improved. The stable control
 does no index mutation during updates. These measurements cannot rule
 out a store regression or establish a general store speedup. The reason
 to retain the change is the consistent gain on deep-tree deletes.
+
+## Milestone 86 — Avoid unchanged parent writes on fitting inserts
+
+A child returning Fit leaves its parent's child list intact. Compare the
+full separator (key and row ID) for non-leftmost children. Encode and write
+only when it changes. Keep the validated minimum read even when a leftmost
+change only propagates upward. Split handling and the page and WAL formats
+are unchanged. Fault injection checks both leftmost and duplicate-key
+inserts, a failed minimum read and a required split write.
+
+### Release comparison
+
+Compare 7423b42 plus the insertion benchmark against M86. Run four pairs,
+alternating the first binary starting with M86. Run once more per version
+with recording enabled for the store diagnostics.
+
+```sh
+RUSTDB_PROFILE_ENABLED=0 cargo test --release --locked --lib profile_milestone83_store profile_milestone86_insert -- --ignored --nocapture --test-threads=1
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib profile_milestone83_store profile_milestone86_insert -- --ignored --nocapture --test-threads=1
+```
+
+Tree runs insert ascending row IDs with keys modulo seven into an empty
+in-memory tree using production limits. Check sorted contents and page
+ownership outside the timer. Store runs use M83's paired histories with
+reopen checks after each publication. Report median of four run medians
+in ms with recording off. Each run uses five builds per tree size and
+three histories per store variant, summing only the eight updates per
+history. Percent changes use unrounded times.
+
+| Workload | M85 | M86 | Time change | Faster pairs |
+|---|---:|---:|---:|---:|
+| Tree 4,096 | 2.87 | 2.59 | -9.5% | 3/4 |
+| Tree 65,536 | 76.60 | 68.12 | -11.1% | 4/4 |
+| Store 512 changing | 143.66 | 142.18 | -1.0% | 2/4 |
+| Store 512 stable | 129.50 | 132.76 | +2.5% | 2/4 |
+| Store 2,048 changing | 307.04 | 309.02 | +0.6% | 3/4 |
+| Store 2,048 stable | 249.07 | 247.03 | -0.8% | 1/4 |
+| Store 4,096 changing | 547.14 | 454.39 | -17.0% | 3/4 |
+| Store 4,096 stable | 414.79 | 414.04 | -0.2% | 3/4 |
+
+Large-tree run medians ranged from 75.55–77.18 ms before and 67.19–69.61
+after. Store timing varied substantially. At 4,096 rows the changing
+baseline ranged from 429 to 634 ms. Avoid extrapolating that store gain.
+
+At 2,048 rows the recorded 28,672 inserts fell from 27.95 to 24.18 ms,
+delete time moved from 38.94 to 38.62 ms and relocation from 54.58 to
+54.07 ms. The nested index interval fell from 71.01 to 67.00 ms. Update
+totals still varied widely (255–343 ms before and 264–331 after with
+recording off). This does not isolate the cause of M85's store slowdown.
+The repeatable tree result supports keeping the change.
+
+Across 216 recorded publications per version, six stable-key final refills
+saved two WAL frames each (8,200 bytes). At 2,048 rows frames fell from
+25 to 23 and at 4,096 from 31 to 29 in all three samples. Other frame
+counts matched. File sizes, free-page counts and cross-page relocation
+counts matched throughout. Unchanged parents can stay out of the dirty
+set. Recovery follows the same protocol.
