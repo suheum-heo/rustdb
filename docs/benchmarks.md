@@ -5407,3 +5407,62 @@ cargo test --release --locked --lib storage::store::tests::profile_milestone81 -
 RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib storage::store::tests::profile_milestone81 -- --ignored --nocapture --exact
 cargo test --release --locked --lib storage::store::tests::profile_milestone81_large -- --ignored --nocapture --exact
 ```
+
+## Milestone 82 — duplicate terminal reads in subtree minimum lookups
+
+Keep M81 (`890f129e03b49e051b651e926832dc32d4c81dba`). The experiment on
+`feat/milestone-82` at `c4bfc01980ceb2573deb637815a78e48131450cc` removed one page clone per
+minimum lookup but failed to improve durable time consistently.
+
+M81 reads the terminal page during leftmost descent, then fetches it again
+to extract the first posting. The editor already holds the page, so the
+second fetch clones a 4 KiB image from memory. The candidate passes the
+first image to a callback before the descent returns. Both arms use M81's
+header validation and first-pair extraction. No page survives the call.
+A multilevel trace checks one read per level and exactly one additional
+terminal read in the reference. Missing-leaf errors match. The test does
+not promise identical behavior for a synthetic reader that fails only on
+the eliminated second read.
+
+The existing occupancy and malformed-header tests passed. Seeded database
+copies matched byte for byte before reopen, including the WAL, and after
+recovery at all six injected commit boundaries. Each history also checks
+reopened rows, indexes, table identity, ownership and free lists. Formatting,
+strict Clippy, locked all-target build and locked tests passed on the
+experiment (674 passed, zero failed, 77 ignored). The trace test was added after benchmarking.
+
+Each pass alternates five pairs of 12 durable two-table publishes per size
+using the M78 growth, shrink, deletion and refill model. The table gives
+median sums of timed publishes in milliseconds, single read / M81 reread.
+Setup, reopening and verification are outside timing.
+
+| Rows per table | Pass 1 | Pass 2 |
+| ---: | ---: | ---: |
+| 128 | 163.91 / 173.68 | 158.70 / 164.88 |
+| 512 | 193.47 / 190.73 | 208.21 / 197.65 |
+| 2,048 | 356.39 / 352.97 | 360.33 / 356.05 |
+| 4,096 | 590.06 / 590.13 | 596.01 / 576.40 |
+
+The smallest histories improved, while both middle sizes were slower in
+both passes. The largest was essentially flat then 3.4% slower. These
+samples cannot isolate the cause of every difference or establish tail
+latency. A third, instrumented pass brings the total to 1,440 publishes.
+At 4,096 rows, both paths made 121,968 minimum lookups per median history.
+The nested minimum interval fell from 22.464 to 14.162 ms, while full leaf
+decodes remained 148,410 and WAL volume remained 140,110,452 bytes in
+34,173 frames. The counter measures lookups. The trace establishes the
+additional reference read per lookup. Recording adds overhead and the
+interval overlaps insertion and deletion timers.
+
+Reproduce on the preserved experiment branch. The shared diagnostic
+output retains the M81 label for minimum counters.
+
+```sh
+cargo test --locked --lib minimum_
+cargo test --release --locked --lib storage::store::tests::profile_milestone82 -- --ignored --nocapture --exact
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib storage::store::tests::profile_milestone82 -- --ignored --nocapture --exact
+```
+
+The merged report leaves production code, page and WAL formats, and
+recovery unchanged. Future index work should separate mutation and
+rebalancing costs on duplicate-heavy deletes before revisiting node reads.
