@@ -5579,3 +5579,49 @@ from 100.10 to 114.83 ms. Timers add overhead and their invocation
 counts differ between paths. On the 4,096-row changing store the same
 stages moved from 13.57/4.60/2.58 to 13.15/1.63/0.63 ms. These are
 nested diagnostics. Use the recording-disabled pairs for elapsed time.
+
+## Milestone 85 — Validate leftmost children without allocating vectors
+
+Leftmost descent needs only the first child ID. Share the internal header
+and count checks with full decoding, then check every child ID for zero
+without constructing separator or child vectors. Preserve the depth bound,
+page reads, terminal reread and corruption errors. The shared walk also
+serves scans. Page and WAL formats and recovery are unchanged.
+
+The regression test compares the first child against full decoding at
+every valid occupancy, corrupts each pointer individually including
+off-path children, and checks malformed headers and counts.
+
+### Release comparison
+
+Use the M83 profiles with recording disabled. Reuse M84's two release
+binaries (pre-M84 unconditional writes with extra timers, and M84) and
+build M85 with the same release test command. Run all six permutations
+of the three binaries once each. Each round includes five samples per
+tree size and three paired histories per store size per binary. Report
+medians of six run medians in ms. Store times cover eight update phases.
+Changes and faster rounds compare M85 with M84 using unrounded times.
+
+| Workload | Pre-M84 | M84 | M85 | Time change | Faster rounds |
+|---|---:|---:|---:|---:|---:|
+| Tree 4,096 | 2.62 | 2.48 | 2.49 | +0.3% | 3/6 |
+| Tree 65,536 | 67.24 | 59.59 | 54.44 | -8.6% | 6/6 |
+| Store 512 changing | 148.30 | 146.02 | 146.44 | +0.3% | 3/6 |
+| Store 512 stable | 133.89 | 134.60 | 136.16 | +1.2% | 1/6 |
+| Store 2,048 changing | 267.53 | 270.43 | 280.57 | +3.8% | 2/6 |
+| Store 2,048 stable | 213.27 | 218.37 | 227.66 | +4.3% | 2/6 |
+| Store 4,096 changing | 457.54 | 471.74 | 456.36 | -3.3% | 4/6 |
+| Store 4,096 stable | 347.07 | 358.25 | 346.59 | -3.3% | 3/6 |
+
+The 49,152-delete loop improved in every round. Run medians ranged
+from 58.80–60.70 ms on M84 and 53.09–55.55 ms on M85. In one extra
+recorded pass per version, the nested minimum interval fell from
+30.11 to 24.31 ms. Recorded borrow, merge and internal repair medians
+matched. The 4,096-entry tree showed little change.
+
+M84's earlier 512-row changing-key slowdown did not repeat against
+pre-M84. Store results remain mixed. At 2,048 rows both changing and
+stable keys slowed, while at 4,096 both improved. The stable control
+does no index mutation during updates. These measurements cannot rule
+out a store regression or establish a general store speedup. The reason
+to retain the change is the consistent gain on deep-tree deletes.
