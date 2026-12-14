@@ -3181,7 +3181,7 @@ fn leftmost_leaf(store: &mut dyn Nodes, root: u32) -> Result<u32, DbError> {
         if page_type(&page)? == TYPE_INDEX_LEAF {
             return Ok(id);
         }
-        id = decode_internal(&page)?.children[0];
+        id = validated_leftmost_child(&page)?;
     }
     Err(corrupt(root))
 }
@@ -3327,7 +3327,7 @@ fn encode_internal(id: u32, node: &Internal) -> Result<Page, DbError> {
     Ok(page)
 }
 
-fn decode_internal(page: &Page) -> Result<Internal, DbError> {
+fn internal_count(page: &Page) -> Result<usize, DbError> {
     let bytes = page.as_slice();
     let id = read_u32(bytes, OFF_ID);
     if page_type(page)? != TYPE_INDEX_INTERNAL
@@ -3341,6 +3341,27 @@ fn decode_internal(page: &Page) -> Result<Internal, DbError> {
     if count == 0 || count > INTERNAL_MAX || read_u16(bytes, INTERNAL_COUNT + 2) != 0 {
         return Err(corrupt(id));
     }
+    Ok(count)
+}
+
+// A minimum lookup needs no separator values. Match decode_internal's
+// child checks even for pointers outside the selected path.
+fn validated_leftmost_child(page: &Page) -> Result<u32, DbError> {
+    let count = internal_count(page)?;
+    let bytes = page.as_slice();
+    let first = read_u32(bytes, INTERNAL_LEFTMOST);
+    if first == 0
+        || (1..=count).any(|i| read_u32(bytes, INTERNAL_LEFTMOST + i * SEPARATOR_LEN) == 0)
+    {
+        return Err(corrupt(read_u32(bytes, OFF_ID)));
+    }
+    Ok(first)
+}
+
+fn decode_internal(page: &Page) -> Result<Internal, DbError> {
+    let count = internal_count(page)?;
+    let bytes = page.as_slice();
+    let id = read_u32(bytes, OFF_ID);
     let mut children = Vec::with_capacity(count + 1);
     children.push(read_u32(bytes, INTERNAL_LEFTMOST));
     let mut keys = Vec::with_capacity(count);
@@ -3504,6 +3525,43 @@ mod tests {
             self.pages.remove(&id);
             self.free.push(id);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn leftmost_child_matches_decode_and_rejects_every_zero_pointer() {
+        for count in 1..=INTERNAL_MAX {
+            let node = Internal {
+                keys: (1..=count).map(|i| (i64::MAX, i as u64)).collect(),
+                children: (1..=count as u32 + 1).collect(),
+            };
+            let page = encode_internal(42, &node).unwrap();
+            assert_eq!(
+                validated_leftmost_child(&page).unwrap(),
+                decode_internal(&page).unwrap().children[0]
+            );
+            for i in 0..=count {
+                let mut bad = page.clone();
+                write_u32(bad.as_mut_slice(), INTERNAL_LEFTMOST + i * SEPARATOR_LEN, 0);
+                let expected = decode_internal(&bad).err().expect("zero child");
+                assert_eq!(
+                    validated_leftmost_child(&bad).unwrap_err().to_string(),
+                    expected.to_string()
+                );
+            }
+            for (offset, value) in [
+                (OFF_TYPE, 0),
+                (OFF_NEXT, 1),
+                (OFF_SLOTS, 1),
+                (PAGE_SIZE - 4, 1),
+                (INTERNAL_COUNT, 0),
+                (INTERNAL_COUNT, INTERNAL_MAX as u16 + 1),
+                (INTERNAL_COUNT + 2, 1),
+            ] {
+                let mut bad = page.clone();
+                write_u16(bad.as_mut_slice(), offset, value);
+                assert!(validated_leftmost_child(&bad).is_err());
+            }
         }
     }
 
