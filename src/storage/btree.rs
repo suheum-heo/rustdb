@@ -2676,11 +2676,16 @@ fn insert_at(
     let child = node.children[child_index];
     match insert_at(store, child, entry, limits, depth + 1)? {
         Inserted::Fit { minimum } => {
-            if child_index > 0 {
+            // No split changed the child list. A new leftmost minimum
+            // propagates upward without changing this page.
+            let changed = child_index > 0 && node.keys[child_index - 1] != minimum;
+            if changed {
                 node.keys[child_index - 1] = minimum;
             }
             let own = subtree_min(store, node.children[0])?;
-            store.write_node(id, encode_internal(id, &node)?)?;
+            if changed {
+                store.write_node(id, encode_internal(id, &node)?)?;
+            }
             Ok(Inserted::Fit { minimum: own })
         }
         Inserted::Split {
@@ -5333,6 +5338,57 @@ mod tests {
         .err()
         .expect("oversized internal node");
         assert!(error.to_string().contains("capacity"), "{error}");
+    }
+
+    #[test]
+    #[ignore = "release duplicate-key insertion with production limits"]
+    fn profile_milestone86_insert() {
+        for n in [4096u64, 65536] {
+            let mut expected: Vec<_> = (1..=n).map(|id| ((id % 7) as i64, id)).collect();
+            expected.sort_unstable();
+            for sample in 0..5 {
+                let mut store = Mem::new();
+                let mut root = 0;
+                let start = std::time::Instant::now();
+                for id in 1..=n {
+                    root = insert(&mut store, root, (id % 7) as i64, id, production()).unwrap();
+                }
+                let wall = start.elapsed().as_nanos();
+                assert_eq!(validate(&mut store, root, production()).unwrap(), expected);
+                assert_pages(&mut store, root);
+                println!(
+                    "\nm86_insert rows={n} sample={sample} wall_ns={wall} pages={}",
+                    store.pages.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fitting_inserts_skip_unchanged_parents_but_keep_reads_and_split_writes() {
+        let entries: Vec<_> = (1..=5).map(|id| (7, id)).collect();
+        let (base, root) = fill(small(), &entries);
+        let probe = |fail_read_after_leaf| Faulty {
+            inner: base.clone(),
+            fail_alloc: false,
+            fail_leaf: false,
+            fail_internal: true,
+            fail_free: false,
+            fail_read_after_leaf,
+            leaf_writes: 0,
+        };
+        let mut store = probe(false);
+        for (key, id) in [(6, 10), (7, 6)] {
+            assert_eq!(insert(&mut store, root, key, id, small()).unwrap(), root);
+        }
+        let mut expected = entries;
+        expected.insert(0, (6, 10));
+        expected.push((7, 6));
+        assert_eq!(validate(&mut store.inner, root, small()).unwrap(), expected);
+        let error = insert(&mut store, root, 7, 7, small()).unwrap_err();
+        assert!(error.to_string().contains("internal write"), "{error}");
+        let error = insert(&mut probe(true), root, 7, 6, small()).unwrap_err();
+        assert!(error.to_string().contains("corrupt"), "{error}");
     }
 
     #[test]
