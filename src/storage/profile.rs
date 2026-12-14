@@ -125,6 +125,7 @@ pub(crate) struct Profile {
     pub relocate_links: Duration,
     #[cfg(test)]
     pub relocate_free: Duration,
+    pub relocate_indexes: Duration,
     #[cfg(test)]
     pub relocate_same: u64,
     #[cfg(test)]
@@ -370,6 +371,7 @@ delete_minimum: Duration::ZERO,
         relocate_place: Duration::ZERO,
         relocate_links: Duration::ZERO,
         relocate_free: Duration::ZERO,
+relocate_indexes: Duration::ZERO,
         relocate_same: 0,
         relocate_moved: 0,
         relocate_cross_page: 0,

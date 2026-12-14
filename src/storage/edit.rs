@@ -653,6 +653,8 @@ impl Editor {
         }
         #[cfg(test)]
         drop(timer);
+        #[cfg(test)]
+        let _indexes = profile::Timer::new(|p| &mut p.relocate_indexes);
         self.maintain_indexes(pager, table_id, row_id, Some(&old_values), Some(values))?;
         Ok(())
     }
