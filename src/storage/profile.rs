@@ -86,6 +86,23 @@ pub(crate) struct Profile {
     #[cfg(test)]
     pub mutation_delete: Duration,
     #[cfg(test)]
+    pub delete_decode: Duration,
+    #[cfg(test)]
+    pub delete_search: Duration,
+    #[cfg(test)]
+    pub delete_write: Duration,
+    #[cfg(test)]
+    pub delete_rebalance: Duration,
+    #[cfg(test)]
+    pub delete_parent: Duration,
+    #[cfg(test)]
+    pub single_borrows: u64,
+    #[cfg(test)]
+    pub single_merges: u64,
+    #[cfg(test)]
+    pub single_internal_repairs: u64,
+
+    #[cfg(test)]
     pub mutation_catalog: Duration,
     #[cfg(test)]
     pub mutation_inserts: u64,
@@ -328,6 +345,15 @@ thread_local! {
         minimum_time: Duration::ZERO,
         minimum_reads: 0,
         mutation_delete: Duration::ZERO,
+        delete_decode: Duration::ZERO,
+        delete_search: Duration::ZERO,
+        delete_write: Duration::ZERO,
+        delete_rebalance: Duration::ZERO,
+        delete_parent: Duration::ZERO,
+        single_borrows: 0,
+        single_merges: 0,
+        single_internal_repairs: 0,
+
         mutation_catalog: Duration::ZERO,
         mutation_inserts: 0,
         mutation_deletes: 0,
@@ -904,6 +930,18 @@ pub(crate) fn note_index_mutation(insert: bool) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn note_single_borrows() {
+    note_u64(|p| &mut p.single_borrows, 1);
+}
+#[cfg(test)]
+pub(crate) fn note_single_merges() {
+    note_u64(|p| &mut p.single_merges, 1);
+}
+#[cfg(test)]
+pub(crate) fn note_single_internal_repairs() {
+    note_u64(|p| &mut p.single_internal_repairs, 1);
+}
 #[cfg(test)]
 mod drop_tests {
     use super::*;

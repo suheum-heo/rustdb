@@ -5466,3 +5466,70 @@ RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib storage::store::tes
 The merged report leaves production code, page and WAL formats, and
 recovery unchanged. Future index work should separate mutation and
 rebalancing costs on duplicate-heavy deletes before revisiting node reads.
+
+## Milestone 83 — Single-entry deletion under duplicate keys
+
+Parent processing was the largest measured stage in both tree sizes and
+all three changing-key store histories. The next experiment should separate
+subtree minimum lookup from parent encoding and writing, especially when
+the separator stays unchanged. Preserve validation and compare against
+the stable-key control before changing production code.
+
+### Method
+
+Run the following first command twice with recording off, then record once.
+
+```sh
+RUSTDB_PROFILE_ENABLED=0 cargo test --release --locked --lib profile_milestone83 -- --ignored --nocapture --test-threads=1
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib profile_milestone83 -- --ignored --nocapture --test-threads=1
+```
+
+For each tree size, five clones start from identical production-limit
+trees with keys equal to row ID modulo seven. Delete the first 75% of
+IDs individually in ascending order. Exclude cloning and final checks
+against a sorted model and page ownership from timing. The ordinary
+suite also runs this check with 2,048 entries and requires a leaf merge.
+
+For each store size in rows per table, run three paired M79 histories
+with changing and stable keys. Each history includes two rounds of four
+updates, subset deletion and refill. Check all 12 publications against
+the model after reopen. Sum only the eight updates per history below.
+Stable keys require zero index mutations during these updates.
+
+### Median wall times in milliseconds
+
+| Workload | Recording off 1 | Off 2 | Recorded |
+|---|---:|---:|---:|
+| Tree 4,096 | 5.15 | 2.68 | 3.74 |
+| Tree 65,536 | 67.33 | 67.89 | 88.04 |
+| Store 512 changing | 148.87 | 148.04 | 154.44 |
+| Store 512 stable | 134.30 | 132.95 | 141.45 |
+| Store 2,048 changing | 260.37 | 287.87 | 294.25 |
+| Store 2,048 stable | 209.27 | 230.40 | 225.15 |
+| Store 4,096 changing | 459.58 | 440.50 | 514.53 |
+| Store 4,096 stable | 334.32 | 340.97 | 371.45 |
+
+### Recorded medians in milliseconds
+
+Tree totals cover the deletion loop. Store totals cover index deletion
+within changing-key updates. Search includes removal from the vector.
+Write includes leaf encoding. Parent time covers subtree minimum lookup
+through internal page write on return, excluding collapsed roots.
+Rebalance includes sibling work. Timers sit inside totals and omit
+some costs such as descent. Medians are independent.
+
+| Workload | Deletes | Total | Decode | Search | Write | Rebalance | Parent |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Tree 4,096 | 3,072 | 3.74 | 0.50 | 0.18 | 0.39 | 0.68 | 0.89 |
+| Tree 65,536 | 49,152 | 88.04 | 8.51 | 2.91 | 6.30 | 1.13 | 37.96 |
+| Store 512 | 7,168 | 10.55 | 1.45 | 0.59 | 1.39 | 0.12 | 2.98 |
+| Store 2,048 | 28,672 | 36.56 | 4.01 | 1.58 | 4.09 | 5.56 | 8.91 |
+| Store 4,096 | 57,344 | 72.12 | 7.87 | 3.14 | 8.22 | 9.12 | 18.05 |
+
+The larger tree saw 479 leaf borrows, 387 leaf merges and 30 internal
+repair calls. The largest store update history saw 10,680 leaf borrows,
+four leaf merges and zero internal repairs. Rebalancing cost depends on
+the history. Recording adds substantial overhead and the smaller tree
+varied considerably between passes. These results establish no speedup.
+All instrumentation is test-only. Production logic, page and WAL formats
+and recovery are unchanged.

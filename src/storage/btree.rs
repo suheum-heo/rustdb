@@ -2742,11 +2742,21 @@ fn delete_at(
     }
     let page = store.read_node(id)?;
     if page_type(&page)? == TYPE_INDEX_LEAF {
+        #[cfg(test)]
+        let _decode = super::profile::Timer::new(|p| &mut p.delete_decode);
         let mut leaf = decode_leaf(&page)?;
+        #[cfg(test)]
+        drop(_decode);
+        #[cfg(test)]
+        let _search = super::profile::Timer::new(|p| &mut p.delete_search);
+
         let Some(index) = leaf.entries.iter().position(|item| *item == entry) else {
             return Err(missing());
         };
         leaf.entries.remove(index);
+        #[cfg(test)]
+        drop(_search);
+
         if leaf.entries.is_empty() {
             if !is_root {
                 return Err(DbError::Internal(
@@ -2755,7 +2765,12 @@ fn delete_at(
             }
             return Ok(Removed::Empty);
         }
+        #[cfg(test)]
+        let _write = super::profile::Timer::new(|p| &mut p.delete_write);
         store.write_node(id, encode_leaf(id, &leaf)?)?;
+        #[cfg(test)]
+        drop(_write);
+
         let minimum = leaf.entries[0];
         if !is_root && leaf.entries.len() < limits.leaf_min {
             return Ok(Removed::Underfull { minimum });
@@ -2777,6 +2792,8 @@ fn delete_at(
             if child_index > 0 {
                 node.keys[child_index - 1] = minimum;
             }
+            #[cfg(test)]
+            let _parent = super::profile::Timer::new(|p| &mut p.delete_parent);
             let own = subtree_min(store, node.children[0])?;
             store.write_node(id, encode_internal(id, &node)?)?;
             Ok(Removed::Present { minimum: own })
@@ -2791,6 +2808,8 @@ fn delete_at(
                     child: node.children[0],
                 });
             }
+            #[cfg(test)]
+            let _parent = super::profile::Timer::new(|p| &mut p.delete_parent);
             let own = subtree_min(store, node.children[0])?;
             let under = !is_root && node.keys.len() < limits.internal_min;
             store.write_node(id, encode_internal(id, &node)?)?;
@@ -2809,11 +2828,15 @@ fn rebalance(
     index: usize,
     limits: Limits,
 ) -> Result<(), DbError> {
+    #[cfg(test)]
+    let _rebalance = super::profile::Timer::new(|p| &mut p.delete_rebalance);
     let id = parent.children[index];
     let page = store.read_node(id)?;
     if page_type(&page)? == TYPE_INDEX_LEAF {
         rebalance_leaf(store, parent, index, limits)
     } else {
+        #[cfg(test)]
+        super::profile::note_single_internal_repairs();
         rebalance_internal(store, parent, index, limits)
     }
 }
@@ -2830,6 +2853,8 @@ fn rebalance_leaf(
         let right_id = parent.children[index + 1];
         let mut right = decode_leaf(&store.read_node(right_id)?)?;
         if right.entries.len() > limits.leaf_min {
+            #[cfg(test)]
+            super::profile::note_single_borrows();
             leaf.entries.push(right.entries.remove(0));
             parent.keys[index] = right.entries[0];
             store.write_node(id, encode_leaf(id, &leaf)?)?;
@@ -2841,6 +2866,8 @@ fn rebalance_leaf(
         let left_id = parent.children[index - 1];
         let mut left = decode_leaf(&store.read_node(left_id)?)?;
         if left.entries.len() > limits.leaf_min {
+            #[cfg(test)]
+            super::profile::note_single_borrows();
             let moved = left.entries.pop().expect("donor leaf");
             leaf.entries.insert(0, moved);
             parent.keys[index - 1] = leaf.entries[0];
@@ -2852,6 +2879,8 @@ fn rebalance_leaf(
     if index + 1 < parent.children.len() {
         let right_id = parent.children[index + 1];
         let right = decode_leaf(&store.read_node(right_id)?)?;
+        #[cfg(test)]
+        super::profile::note_single_merges();
         leaf.entries.extend(right.entries);
         leaf.right = right.right;
         if right.right != 0 {
@@ -2868,6 +2897,8 @@ fn rebalance_leaf(
     }
     let left_id = parent.children[index - 1];
     let mut left = decode_leaf(&store.read_node(left_id)?)?;
+    #[cfg(test)]
+    super::profile::note_single_merges();
     left.entries.extend(leaf.entries);
     left.right = leaf.right;
     if leaf.right != 0 {
@@ -3481,6 +3512,73 @@ mod tests {
                     assert_eq!(actual.unwrap(), leaf.entries[0]);
                 }
             }
+        }
+    }
+
+    fn deletion_history(n: u64, recording: bool) {
+        use crate::storage::profile;
+        let _guard = profile::enable();
+        profile::set_enabled(false);
+        let mut tree = Mem::new();
+        let mut root = 0;
+        let mut model = BTreeMap::new();
+        for id in 1..=n {
+            let key = (id % 7) as i64;
+            root = insert(&mut tree, root, key, id, production()).unwrap();
+            model.insert((key, id), ());
+        }
+        let mut reference = None;
+        for sample in 0..5 {
+            let mut copy = tree.clone();
+            let mut current = root;
+            profile::reset();
+            profile::set_enabled(recording);
+            let start = std::time::Instant::now();
+            for id in 1..=n * 3 / 4 {
+                current = delete(&mut copy, current, (id % 7) as i64, id, production()).unwrap();
+            }
+            let wall = start.elapsed().as_nanos();
+            let p = profile::take();
+            profile::set_enabled(false);
+            if recording {
+                assert!(p.single_merges > 0);
+            } else {
+                assert_eq!(p, Default::default());
+            }
+            println!(
+                "\nm83_tree rows={n} sample={sample} wall_ns={wall} decode={} search={} write={} rebalance={} parent={} borrows={} merges={} internal={}",
+                p.delete_decode.as_nanos(),
+                p.delete_search.as_nanos(),
+                p.delete_write.as_nanos(),
+                p.delete_rebalance.as_nanos(),
+                p.delete_parent.as_nanos(),
+                p.single_borrows,
+                p.single_merges,
+                p.single_internal_repairs
+            );
+            let survivors = reference.get_or_insert_with(|| {
+                model.retain(|(_, id), _| *id > n * 3 / 4);
+                model.keys().copied().collect::<Vec<_>>()
+            });
+            assert_eq!(
+                validate(&mut copy, current, production()).unwrap(),
+                *survivors
+            );
+            assert_pages(&mut copy, current);
+        }
+    }
+
+    #[test]
+    fn single_delete_rebalance_profile_matches_model() {
+        deletion_history(2048, true);
+    }
+
+    #[test]
+    #[ignore = "release single-entry duplicate-key deletion breakdown"]
+    fn profile_milestone83_tree() {
+        let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
+        for n in [4096, 65536] {
+            deletion_history(n, recording);
         }
     }
 
