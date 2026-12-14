@@ -1860,6 +1860,19 @@ mod tests {
                         p.update_relocate.as_nanos(),
                         p.tree_validate.as_nanos()
                     );
+                    println!(
+                        "m83_store rows={count} sample={sample_number} cycle={cycle} stable={stable} wall_ns={wall} calls={} delete={} decode={} search={} write={} rebalance={} parent={} borrows={} merges={} internal={}",
+                        p.mutation_deletes,
+                        p.mutation_delete.as_nanos(),
+                        p.delete_decode.as_nanos(),
+                        p.delete_search.as_nanos(),
+                        p.delete_write.as_nanos(),
+                        p.delete_rebalance.as_nanos(),
+                        p.delete_parent.as_nanos(),
+                        p.single_borrows,
+                        p.single_merges,
+                        p.single_internal_repairs
+                    );
                     if recording && stable && cycle % 6 < 4 {
                         assert_eq!((p.mutation_inserts, p.mutation_deletes), (0, 0));
                     }
@@ -1888,6 +1901,14 @@ mod tests {
     fn profile_milestone79() {
         println!("milestone79 baseline=06bafbbd1249f7d9b8aa7dbee8aaaea5dd858418 durable=true");
         for count in [128, 512, 2048] {
+            milestone79_cycles(count, 3);
+        }
+    }
+
+    #[test]
+    #[ignore = "release single deletion breakdown in indexed histories"]
+    fn profile_milestone83_store() {
+        for count in [512, 2048, 4096] {
             milestone79_cycles(count, 3);
         }
     }
