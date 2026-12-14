@@ -5746,3 +5746,49 @@ These groups describe variation within one build. They cannot establish
 why M85 varied relative to M84. The next experiment should measure
 contiguous dirty-page runs and the cost of seeking before every database
 page write. Preserve checkpoint ordering, failure boundaries and syncs.
+
+## Milestone 88 — Skip redundant seeks within checkpoint page runs
+
+A successful full-page write advances the private database file cursor by
+one page. Track the next ID only inside the checkpoint write loop. Seek
+before the first page and after any gap, repeat or backward jump. Checked
+addition prevents wraparound. No sorting, buffering or combining writes.
+Keep the injection check before each page, the same write_all error path,
+all syncs, WAL encoding and recovery's explicit seek per page.
+
+The new test starts at a deliberately unaligned offset, interrupts before
+each of eight writes and checks every database byte against an independent
+image, including untouched pages. It also checks the completed image and
+five seeks across the deliberately irregular sequence. The existing
+partial-checkpoint replay and recovery suites pass. These are injected
+failures, not physical power-loss tests.
+
+### Release comparison
+
+Use M87's profile_milestone87 commands on 5895aaa and this change with
+syncs enabled. Run four pairs, candidate first on odd pairs. Record phases
+in pairs 2 and 3 only. Each pass has eight changing and eight stable
+histories of 12 publications with reopen checks. Sum eight updates per
+history as in M87. All 1,536 publications passed. The 384 matched pairs
+with counters enabled agreed on WAL byte counts, frame counts and
+relocation counts. This compares volumes, not full file contents.
+
+| Eight updates at 2,048 rows/table | M87 | M88 |
+|---|---:|---:|
+| Changing seeks | 14,621 | 16 |
+| Stable seeks | 14,386 | 48 |
+| Changing database write interval, recorded ms | 30.85 | 28.92 |
+| Stable database write interval, recorded ms | 31.79 | 26.31 |
+| Changing wall, recording off, pair 1 ms | 271.35 | 265.91 |
+| Changing wall, recording off, pair 4 ms | 332.29 | 328.50 |
+| Stable wall, recording off, pair 1 ms | 220.02 | 217.78 |
+| Stable wall, recording off, pair 4 ms | 281.79 | 281.53 |
+
+M87 seeks once per frame by construction. M88 counts explicit seek calls
+in test builds. Counts held across all 16 recorded histories per mode.
+Database write medians pool those histories and exclude the subsequent
+database sync. Wall medians use eight histories per mode per pair.
+Both recorded pairs favored M88 for the write interval in both modes.
+Elapsed time varied substantially between passes. The repeatable benefit
+is removing over 99% of seek calls here, with modest wall improvements
+in these pairs. Sparse writes may have no adjacent pages to exploit.

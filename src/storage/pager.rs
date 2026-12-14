@@ -227,18 +227,7 @@ impl Pager {
             )));
         }
         let write_mark = profile::start();
-        for (written, (id, page)) in pages.iter().enumerate() {
-            if inject
-                == Some(Inject::DuringCheckpoint(
-                    u32::try_from(written).unwrap_or(u32::MAX),
-                ))
-            {
-                return Err(StepError::AfterCommit(DbError::Storage(
-                    "injected failure during checkpoint".to_string(),
-                )));
-            }
-            wal::write_page(&mut self.file, *id, page).map_err(StepError::AfterCommit)?;
-        }
+        write_checkpoint_pages(&mut self.file, &pages, inject)?;
         profile::add_db_write(write_mark);
         let db_sync = profile::start();
         let synced = {
@@ -609,6 +598,43 @@ fn sync_parent(path: &Path) -> Result<(), DbError> {
     })
 }
 
+fn write_checkpoint_pages(
+    file: &mut File,
+    pages: &[(u32, Page)],
+    inject: Option<Inject>,
+) -> Result<(), StepError> {
+    let mut next = None;
+    #[cfg(test)]
+    let mut seeks = 0;
+    for (written, (id, page)) in pages.iter().enumerate() {
+        if inject
+            == Some(Inject::DuringCheckpoint(
+                u32::try_from(written).unwrap_or(u32::MAX),
+            ))
+        {
+            return Err(StepError::AfterCommit(DbError::Storage(
+                "injected failure during checkpoint".to_string(),
+            )));
+        }
+        // A successful full-page write positions this private file at the
+        // next page. Never assume a cursor position across checkpoints.
+        if next == Some(*id) {
+            wal::write_page_at_cursor(file, page)
+        } else {
+            #[cfg(test)]
+            {
+                seeks += 1;
+            }
+            wal::write_page(file, *id, page)
+        }
+        .map_err(StepError::AfterCommit)?;
+        next = id.checked_add(1);
+    }
+    #[cfg(test)]
+    profile::note_checkpoint_seeks(seeks);
+    Ok(())
+}
+
 fn open_database(path: &Path) -> Result<File, DbError> {
     File::options()
         .read(true)
@@ -716,6 +742,43 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn checkpoint_runs_match_explicit_seeks_at_every_failure_boundary() {
+        let _guard = profile::enable();
+        let dir = TempDir::new();
+        let path = dir.0.join("checkpoint");
+        let pages: Vec<_> = [2, 3, 4, 6, 1, 1, 2, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let mut page = Page::new();
+                page.as_mut_slice().fill(i as u8 + 1);
+                (id, page)
+            })
+            .collect();
+        let mut expected = vec![0xee; 7 * PAGE_SIZE];
+        for stop in 0..=pages.len() {
+            fs::write(&path, vec![0xee; 7 * PAGE_SIZE]).unwrap();
+            let mut file = open_database(&path).unwrap();
+            file.seek(SeekFrom::Start(13)).unwrap();
+            profile::reset();
+            let result = write_checkpoint_pages(
+                &mut file,
+                &pages,
+                Some(Inject::DuringCheckpoint(stop as u32)),
+            );
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            if let Some((id, page)) = pages.get(stop) {
+                assert!(matches!(result, Err(StepError::AfterCommit(_))));
+                let start = *id as usize * PAGE_SIZE;
+                expected[start..start + PAGE_SIZE].copy_from_slice(page.as_slice());
+            } else {
+                result.unwrap();
+                assert_eq!(profile::take().checkpoint_seeks, 5);
+            }
         }
     }
 

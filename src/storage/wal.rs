@@ -396,6 +396,10 @@ fn read_page0(file: &mut File) -> Result<Page, DbError> {
 pub(crate) fn write_page(file: &mut File, id: u32, page: &Page) -> Result<(), DbError> {
     file.seek(SeekFrom::Start(u64::from(id) * PAGE_SIZE as u64))
         .map_err(|error| DbError::Storage(format!("failed to write database file: {error}")))?;
+    write_page_at_cursor(file, page)
+}
+
+pub(crate) fn write_page_at_cursor(file: &mut File, page: &Page) -> Result<(), DbError> {
     file.write_all(page.as_slice())
         .map_err(|error| DbError::Storage(format!("failed to write database file: {error}")))?;
     Ok(())

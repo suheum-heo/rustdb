@@ -144,6 +144,8 @@ pub(crate) struct Profile {
     pub result_project: Duration,
     pub wal_write: Duration,
     pub wal_sync: Duration,
+    #[cfg(test)]
+    pub checkpoint_seeks: u64,
     pub db_write: Duration,
     pub db_sync: Duration,
     pub wal_clear: Duration,
@@ -382,6 +384,7 @@ relocate_indexes: Duration::ZERO,
         result_project: Duration::ZERO,
         wal_write: Duration::ZERO,
         wal_sync: Duration::ZERO,
+        checkpoint_seeks: 0,
         db_write: Duration::ZERO,
         db_sync: Duration::ZERO,
         wal_clear: Duration::ZERO,
@@ -746,6 +749,11 @@ impl Drop for SuspendSync {
 #[cfg(test)]
 pub(crate) fn sync_suspended() -> bool {
     SUSPEND_SYNC.with(|flag| flag.get())
+}
+
+#[cfg(test)]
+pub(crate) fn note_checkpoint_seeks(count: u64) {
+    note_u64(|p| &mut p.checkpoint_seeks, count);
 }
 
 pub(crate) fn note_frames(count: u32) {
