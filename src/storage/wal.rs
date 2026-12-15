@@ -71,7 +71,7 @@ pub(crate) struct Plan<'a> {
 
 /// Bytes of a log with a commit trailer. `new commit id` is `base + 1`.
 pub(crate) fn encode_committed(plan: &Plan<'_>) -> Result<Vec<u8>, DbError> {
-    let mut bytes = encode_body(plan)?;
+    let mut bytes = encode_body(plan, TRAILER_LEN)?;
     let frames = &bytes[HEADER_LEN..];
     let mut trailer = [0u8; TRAILER_LEN];
     trailer[..8].copy_from_slice(&COMMIT_MAGIC);
@@ -94,16 +94,24 @@ pub(crate) fn encode_committed(plan: &Plan<'_>) -> Result<Vec<u8>, DbError> {
 }
 
 pub(crate) fn encode_uncommitted(plan: &Plan<'_>) -> Result<Vec<u8>, DbError> {
-    encode_body(plan)
+    encode_body(plan, 0)
 }
 
-fn encode_body(plan: &Plan<'_>) -> Result<Vec<u8>, DbError> {
+fn encode_body(plan: &Plan<'_>, trailer_len: usize) -> Result<Vec<u8>, DbError> {
     if plan.nonce == 0 {
         return Err(DbError::Internal(
             "redo log requires a database nonce".to_string(),
         ));
     }
-    let mut bytes = vec![0u8; HEADER_LEN];
+    // Size the completed buffer once, including any trailer appended by the caller.
+    let len = plan
+        .frames
+        .len()
+        .checked_mul(FRAME_LEN)
+        .and_then(|n| n.checked_add(HEADER_LEN + trailer_len))
+        .ok_or_else(|| DbError::Storage("redo log length overflow".to_string()))?;
+    let mut bytes = Vec::with_capacity(len);
+    bytes.resize(HEADER_LEN, 0);
     bytes[..8].copy_from_slice(&LOG_MAGIC);
     bytes[8..12].copy_from_slice(&LOG_VERSION.to_le_bytes());
     bytes[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
@@ -461,6 +469,86 @@ mod tests {
             encode_committed(&plan).unwrap()
         };
         (table, bitwise)
+    }
+
+    #[test]
+    fn committed_and_uncommitted_logs_match_the_frame_layout() {
+        for count in [0u32, 1, 2, 63, 64, 65, 257] {
+            let frames: Vec<_> = (1..=count)
+                .rev()
+                .map(|id| (id, sealed(id, id as u8)))
+                .collect();
+            let plan = Plan {
+                nonce: 9,
+                base_commit: 4,
+                frames: &frames,
+            };
+            let mut expected = vec![0; HEADER_LEN];
+            expected[..8].copy_from_slice(&LOG_MAGIC);
+            expected[8..12].copy_from_slice(&LOG_VERSION.to_le_bytes());
+            expected[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+            expected[16..24].copy_from_slice(&9u64.to_le_bytes());
+            expected[24..32].copy_from_slice(&4u64.to_le_bytes());
+            for (id, page) in &frames {
+                expected.extend_from_slice(&id.to_le_bytes());
+                expected.extend_from_slice(page.as_slice());
+            }
+            assert_eq!(encode_uncommitted(&plan).unwrap(), expected);
+            let crc = {
+                let _guard = ForceBitwiseCrc::new();
+                page::checksum(&expected[HEADER_LEN..])
+            };
+            expected.extend_from_slice(&COMMIT_MAGIC);
+            expected.extend_from_slice(&count.to_le_bytes());
+            expected.extend_from_slice(&crc.to_le_bytes());
+            expected.extend_from_slice(&5u64.to_le_bytes());
+            expected.extend_from_slice(&[0; 8]);
+            assert_eq!(encode_committed(&plan).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "release WAL encoding and finished-buffer checksum breakdown"]
+    fn profile_milestone90() {
+        use crate::storage::profile;
+        use std::hint::black_box;
+        for count in [1u32, 64, 2048, 2968] {
+            let frames: Vec<_> = (0..count).map(|id| (id, sealed(id, id as u8))).collect();
+            let plan = Plan {
+                nonce: 9,
+                base_commit: 4,
+                frames: &frames,
+            };
+            let reference = {
+                let _guard = ForceBitwiseCrc::new();
+                encode_committed(&plan).unwrap()
+            };
+            let repeats = match count {
+                1 => 1024,
+                64 => 32,
+                _ => 2,
+            };
+            let _profile = profile::enable();
+            for sample in 0..9 {
+                profile::reset();
+                let start = std::time::Instant::now();
+                let mut capacity = 0;
+                for _ in 0..repeats {
+                    let bytes = black_box(encode_committed(black_box(&plan)).unwrap());
+                    capacity = bytes.capacity();
+                }
+                let wall = start.elapsed().as_nanos();
+                let crc = profile::take().wal_crc.as_nanos();
+                assert_eq!(encode_committed(&plan).unwrap(), reference);
+                println!(
+                    "\nm90 frames={count} sample={sample} bytes={} capacity={capacity} total={} crc={} other={}",
+                    reference.len(),
+                    wall / repeats,
+                    crc / repeats,
+                    (wall - crc) / repeats
+                );
+            }
+        }
     }
 
     #[test]
