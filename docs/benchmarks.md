@@ -5841,3 +5841,62 @@ fell by 72% and 78% respectively. Each wall row is a median of eight
 histories. Both profiling-off pairs favored batching. Total times varied
 substantially and the first recorded pair was slower overall despite
 faster writes. Sparse workloads without adjacent pages cannot batch.
+
+## Milestone 90 — Reserve the final redo-log buffer size
+
+Compute the required header, frame and optional trailer space before
+serializing. Initialize only the header. Keep the finished-buffer CRC,
+frame order, trailer, syncs, checkpoints and recovery unchanged. A new
+test constructs both log layouts independently with the bitwise CRC and
+checks every byte at 0, 1, 2, 63, 64, 65 and 257 frames.
+
+### Encoder
+
+Compare M89 (6c6fbea plus the same test instrumentation) and M90. Run
+four passes per version, alternating which starts first. The first two
+individual runs were separated by the candidate build and tests.
+
+```sh
+cargo test --release --locked --lib profile_milestone90 -- --ignored --nocapture --test-threads=1
+```
+
+Each pass records nine samples per size. Divide elapsed time by 1,024,
+32, 2 and 2 encodes respectively. Include buffer destruction and exclude
+fixture construction and bitwise-reference checks. Medians below pool
+36 samples per size per version. Capacity is reported by Vec, not RSS.
+
+| Frames | M89 capacity B | M90 capacity B | M89 µs | M90 µs |
+|---:|---:|---:|---:|---:|
+| 1 | 8,328 | 4,196 | 1.81 | 1.97 |
+| 64 | 266,496 | 262,496 | 108.41 | 114.39 |
+| 2,048 | 8,527,872 | 8,396,896 | 3,902.61 | 3,429.72 |
+| 2,968 | 17,055,744 | 12,168,896 | 5,775.92 | 4,956.16 |
+
+Both large sizes improved in all four pass medians. At 2,968 frames,
+the median interval outside CRC fell from 927 to 267 µs. This includes
+allocation, copying and other overhead. The two smallest pooled medians
+rose, although their non-CRC intervals improved and total time varied
+between passes. The change targets large logs.
+
+### Durable updates
+
+Repeat M89's four pairs of profile_milestone87 with M90 first in pairs
+1 and 3. Enable recording in pairs 2 and 3 only. Each run includes eight
+paired histories at 2,048 rows per table. Reopen all 12 publications
+per history. Sum the eight updates for timing. All 1,536 publications
+passed. Across 384 recorded pairs WAL lengths, frames, seeks, batches
+and relocation counts matched.
+
+| Recorded median over 16 histories, ms | M89 | M90 |
+|---|---:|---:|
+| Changing keys, WAL encoding | 29.06 | 26.17 |
+| Changing keys, CRC within encoding | 23.85 | 23.55 |
+| Changing keys, encoding excluding CRC | 5.24 | 2.62 |
+| Stable keys, WAL encoding | 28.44 | 25.52 |
+| Stable keys, CRC within encoding | 23.46 | 23.27 |
+| Stable keys, encoding excluding CRC | 5.14 | 2.17 |
+
+Subtract CRC per publication before aggregation. Both recorded pairs
+improved encoding in both modes. With recording off, pooled median
+wall times moved from 274.07 to 275.28 ms for changing keys and 228.40
+to 229.07 ms for stable keys. No general end-to-end speedup is established.

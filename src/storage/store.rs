@@ -1893,7 +1893,7 @@ mod tests {
                         assert!(p.relocate_cross_page <= p.relocate_moved);
                         saw_relocation |= p.relocate_same + p.relocate_moved > 0;
                         println!(
-                            "m87 rows={count} sample={sample_number} cycle={cycle} stable={stable} wall={wall} same={} moved={} cross={} frames={} bytes={} apply={} update_indexes={} update_relocate={} relocate_delete={} relocate_place={} relocate_links={} relocate_free={} relocate_indexes={} wal_encode={} wal_write={} wal_sync={} db_write={} db_sync={} wal_clear={} page_seal={} seeks={} batches={}",
+                            "m87 rows={count} sample={sample_number} cycle={cycle} stable={stable} wall={wall} same={} moved={} cross={} frames={} bytes={} apply={} update_indexes={} update_relocate={} relocate_delete={} relocate_place={} relocate_links={} relocate_free={} relocate_indexes={} wal_encode={} wal_write={} wal_sync={} db_write={} db_sync={} wal_clear={} page_seal={} seeks={} batches={} wal_crc={}",
                             p.relocate_same,
                             p.relocate_moved,
                             p.relocate_cross_page,
@@ -1915,7 +1915,8 @@ mod tests {
                             p.wal_clear.as_nanos(),
                             p.page_seal.as_nanos(),
                             p.checkpoint_seeks,
-                            p.checkpoint_batches
+                            p.checkpoint_batches,
+                            p.wal_crc.as_nanos()
                         );
                     }
                     if recording && stable && cycle % 6 < 4 {
