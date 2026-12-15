@@ -5900,3 +5900,68 @@ Subtract CRC per publication before aggregation. Both recorded pairs
 improved encoding in both modes. With recording off, pooled median
 wall times moved from 274.07 to 275.28 ms for changing keys and 228.40
 to 229.07 ms for stable keys. No general end-to-end speedup is established.
+
+## Milestone 91 — Accelerate IEEE CRC-32 for page seals and redo logs
+
+Call crc32fast 1.5.6 through its safe hash API. RustDB still forbids
+unsafe code. The dependency handles CPU detection, specialized intrinsics
+and portable fallback. The checksum stays CRC-32/ISO-HDLC. The previous
+M42 note incorrectly grouped ARM's IEEE CRC32 instructions with CRC32C.
+CRC32C uses a different polynomial and cannot replace this checksum.
+
+Keep slicing-by-8, the byte table and the bit loop in tests. Compare the
+active implementation against slicing-by-8 at 32 offsets and 272 lengths
+per offset. Existing tests check published answers, exact sealed pages,
+committed and uncommitted log bytes, damaged logs and interrupted recovery.
+The checksum still covers the completed frame buffer. Page and log layouts,
+sync order and recovery protocol are unchanged.
+
+### Release measurements on aarch64-apple-darwin
+
+Run the following single-threaded with the M90 and M91 release builds.
+The first command includes both implementations on M91.
+
+```sh
+cargo test --release --locked --lib profile_crc32_implementations -- --ignored --nocapture --test-threads=1
+cargo test --release --locked --lib profile_milestone90 -- --ignored --nocapture --test-threads=1
+RUSTDB_PROFILE_ENABLED=0 cargo test --release --locked --lib profile_milestone87 -- --ignored --nocapture --test-threads=1
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib profile_milestone87 -- --ignored --nocapture --test-threads=1
+```
+
+Warm checksum medians across five timed loops on the same buffers fell
+from 1,574 to 38 ns for 4 KiB and 4.869 to 0.129 ms for 12 MiB. The
+checksums matched (0x7f87da95 and 0x6e86b9af respectively). These are
+hot-buffer measurements. CPU and memory behavior affect throughput.
+
+| Committed WAL frames | M90 encoding µs | M91 encoding µs |
+|---|---:|---:|
+| 1 | 1.69 | 0.14 |
+| 64 | 107.68 | 8.48 |
+| 2,048 | 3,426.07 | 260.09 |
+| 2,968 | 4,971.29 | 377.22 |
+
+Each size pools 36 samples over four passes per binary using M90's
+repetition counts. Compare against M90 merge fb73c90. For the M87
+histories alternate which binary starts each pair, M91 first on odd
+pairs. Keep syncs enabled throughout. Check all 12 publications per
+history after reopen. Sum the eight update intervals per history.
+The 384 paired recorded publications matched on frame counts, WAL
+lengths, seeks, batches and relocation counts. All 1,536 publications
+passed their model checks.
+
+| Eight updates at 2,048 rows per table, ms | M90 | M91 |
+|---|---:|---:|
+| Changing keys, wall, pair 1 | 234.49 | 195.78 |
+| Changing keys, wall, pair 4 | 319.02 | 288.22 |
+| Stable keys, wall, pair 1 | 188.24 | 148.14 |
+| Stable keys, wall, pair 4 | 277.86 | 230.84 |
+| Changing keys, recorded page sealing | 24.03 | 2.22 |
+| Changing keys, recorded WAL encoding | 26.51 | 2.67 |
+| Changing keys, recorded CRC inside WAL encoding | 23.76 | 0.71 |
+| Stable keys, recorded page sealing | 24.21 | 2.62 |
+| Stable keys, recorded WAL encoding | 27.18 | 3.35 |
+
+Wall rows use eight histories each with profiling off. Recorded rows
+pool 16 histories per mode in pairs 2 and 3. Recorded wall times were
+mixed despite lower sealing and encoding times. With profiling off both
+pairs improved in both modes. No speedup is assumed on other CPUs.
