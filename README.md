@@ -323,7 +323,7 @@ The release profiles are `profile_milestone39`, `profile_milestone40`, `profile_
 
 Page seals and the redo-log trailer use CRC-32/ISO-HDLC. The reflected polynomial is `0xEDB88320`, the state starts at `0xFFFFFFFF`, and the stored value is the inverted state. An empty buffer finishes as 0. The ASCII input `123456789` finishes as `0xCBF43926`. The page checksum covers all 4096 bytes with bytes 8..12 treated as zero. The trailer checksum covers the frames only: each little-endian page id and the following 4096 page bytes. The 64-byte log header and the 32-byte trailer are outside that range.
 
-The implementation folds eight input bytes through tables generated from that polynomial, then finishes a short tail one byte at a time. A test can force the original bit loop. The two paths produce the same checksum on the known answers, on deterministic buffers, and on the sealed pages and logs in the benchmark notes. Recovery recomputes the checksum from the bytes on disk. ARM CRC32 and SSE4.2 CRC32 instructions use a different polynomial and are not used. There is no migration and no new page or log field.
+RustDB calls the safe `crc32fast::hash` API. The dependency selects accelerated code on supported CPUs and has a portable fallback. Tests compare the result with the previous slicing-by-8 implementation and the original bit loop. Recovery checks the same bytes on disk. Existing databases and redo logs require no migration.
 
 ## Heap unlink
 

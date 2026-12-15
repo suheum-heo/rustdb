@@ -888,12 +888,15 @@ pub(crate) fn checksum(bytes: &[u8]) -> u32 {
 }
 
 /// Reflected CRC-32 polynomial. ISO-HDLC, PNG, and Ethernet use this value.
+#[cfg(test)]
 const CRC_POLY: u32 = 0xEDB8_8320;
 
 /// Eight slices of reflected CRC-32/ISO-HDLC, generated from [`CRC_POLY`].
 /// Slice 0 is the one-byte table.
+#[cfg(test)]
 const CRC_SLICE_TABLES: [[u32; 256]; 8] = crc_slice_tables();
 
+#[cfg(test)]
 const fn crc_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     let mut index = 0;
@@ -915,16 +918,13 @@ const fn crc_table() -> [u32; 256] {
 }
 
 /// CRC-32/ISO-HDLC. The state starts at `0xFFFFFFFF` and the result is inverted.
-///
-/// Eight input bytes are folded through [`CRC_SLICE_TABLES`]. A remainder uses
-/// the one-byte table. ARM CRC32 and SSE4.2 CRC32 instructions use the
-/// Castagnoli polynomial, so they are not this checksum.
+/// Use the safe IEEE checksum API for both stored and recomputed values.
 fn crc32(bytes: &[u8]) -> u32 {
     #[cfg(test)]
     if bitwise_crc_forced() {
         return crc32_bitwise(bytes);
     }
-    crc32_slice8(bytes)
+    crc32fast::hash(bytes)
 }
 
 #[cfg(test)]
@@ -951,6 +951,7 @@ fn crc32_bitwise(bytes: &[u8]) -> u32 {
     !crc
 }
 
+#[cfg(test)]
 fn crc32_slice8(bytes: &[u8]) -> u32 {
     let tables = &CRC_SLICE_TABLES;
     let mut crc = 0xFFFF_FFFFu32;
@@ -975,6 +976,7 @@ fn crc32_slice8(bytes: &[u8]) -> u32 {
     !crc
 }
 
+#[cfg(test)]
 const fn crc_slice_tables() -> [[u32; 256]; 8] {
     let mut tables = [[0u32; 256]; 8];
     let base = crc_table();
@@ -1003,7 +1005,7 @@ thread_local! {
 
 /// Checksum with the original bit loop.
 ///
-/// A commit uses the lookup table. This guard is the reference path.
+/// This guard forces the reference path for page and log comparisons.
 #[cfg(test)]
 pub(crate) struct ForceBitwiseCrc;
 
@@ -1344,6 +1346,42 @@ mod tests {
     }
 
     #[test]
+    fn checksum_matches_slice8_across_offsets_and_block_tails() {
+        let mut state = 0x7a91_b56d_u32;
+        let bytes: Vec<u8> = (0..(64 * 4100 + 64))
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+        for offset in 0..32 {
+            for len in (0..=257).chain([
+                511,
+                512,
+                513,
+                1023,
+                1024,
+                1025,
+                4095,
+                4096,
+                4097,
+                4100,
+                8191,
+                8192,
+                8193,
+                64 * 4100,
+            ]) {
+                let input = &bytes[offset..offset + len];
+                assert_eq!(
+                    checksum(input),
+                    crc32_slice8(input),
+                    "offset={offset} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_sealed_page_keeps_the_bitwise_checksum_bytes() {
         let mut fast = sealed_heap();
         let slow = {
@@ -1418,6 +1456,7 @@ mod tests {
                 *byte = (state >> 24) as u8;
             }
             let reference = crc32_bitwise(&bytes);
+            assert_eq!(checksum(&bytes), reference);
             assert_eq!(crc32_table(&bytes), reference);
             assert_eq!(crc32_slice8(&bytes), reference);
             let repeats = if length <= 64 {
@@ -1435,6 +1474,7 @@ mod tests {
                 ("bitwise", crc32_bitwise as fn(&[u8]) -> u32),
                 ("table", crc32_table as fn(&[u8]) -> u32),
                 ("slice8", crc32_slice8 as fn(&[u8]) -> u32),
+                ("crc32fast", checksum as fn(&[u8]) -> u32),
             ] {
                 let cold = std::time::Instant::now();
                 let cold_sum = std::hint::black_box(function(std::hint::black_box(&bytes)));

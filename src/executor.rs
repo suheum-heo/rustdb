@@ -31978,7 +31978,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "release profile of the slicing-by-8 checksum"]
+    #[ignore = "release profile of the active checksum against the bit loop"]
     fn profile_milestone42() {
         let cpu = profile_command("sysctl", &["-n", "machdep.cpu.brand_string"]);
         let mem = profile_command("sysctl", &["-n", "hw.memsize"]);
@@ -32035,7 +32035,7 @@ mod tests {
                 let checksum = mutation_checksum(&mut db);
                 println!(
                     "milestone42 sample kind={kind} rows={rows} n={sample} mode={} wall_us={wall} seal_us={} verify_us={} encode_us={} crc_us={} wal_write_us={} wal_sync_us={} db_write_us={} db_sync_us={} wal_bytes={} frames={} heap_pages={} index_pages={} other_pages={} scratch_bytes={} checksum={checksum} count={count:?}",
-                    if bitwise { "bitwise" } else { "slice8" },
+                    if bitwise { "bitwise" } else { "crc32fast" },
                     phases.page_seal.as_micros(),
                     phases.page_verify.as_micros(),
                     phases.wal_encode.as_micros(),
@@ -32068,7 +32068,7 @@ mod tests {
             bit_walls.push(bit.0);
         }
         println!(
-            "milestone42 median kind={kind} rows={rows} samples={samples} slice8_us={} bitwise_us={} slice8_min_us={} slice8_max_us={} bitwise_min_us={} bitwise_max_us={}",
+            "milestone42 median kind={kind} rows={rows} samples={samples} crc32fast_us={} bitwise_us={} crc32fast_min_us={} crc32fast_max_us={} bitwise_min_us={} bitwise_max_us={}",
             median(&table_walls),
             median(&bit_walls),
             table_walls.iter().min().copied().unwrap_or(0),
