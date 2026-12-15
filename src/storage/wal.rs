@@ -46,7 +46,8 @@ pub(crate) enum Inject {
     CommitSyncFailed,
     /// A synced trailer is left on disk. The database file is not modified.
     AfterLogSync,
-    /// The log is synced and this many checkpoint writes have hit the file.
+    /// The log is synced and this many pages have been written, even mid-batch.
+    #[cfg_attr(not(test), allow(dead_code))]
     DuringCheckpoint(u32),
     /// The database file is synced and the log is still complete.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -393,9 +394,14 @@ fn read_page0(file: &mut File) -> Result<Page, DbError> {
     Ok(page)
 }
 
-pub(crate) fn write_page(file: &mut File, id: u32, page: &Page) -> Result<(), DbError> {
+pub(crate) fn seek_page(file: &mut File, id: u32) -> Result<(), DbError> {
     file.seek(SeekFrom::Start(u64::from(id) * PAGE_SIZE as u64))
         .map_err(|error| DbError::Storage(format!("failed to write database file: {error}")))?;
+    Ok(())
+}
+
+fn write_page(file: &mut File, id: u32, page: &Page) -> Result<(), DbError> {
+    seek_page(file, id)?;
     write_page_at_cursor(file, page)
 }
 

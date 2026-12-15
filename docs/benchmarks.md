@@ -5792,3 +5792,52 @@ Both recorded pairs favored M88 for the write interval in both modes.
 Elapsed time varied substantially between passes. The repeatable benefit
 is removing over 99% of seek calls here, with modest wall improvements
 in these pairs. Sparse writes may have no adjacent pages to exploit.
+
+## Milestone 89 — Batch contiguous checkpoint writes
+
+Walk dirty pages in their supplied order, seek at each discontinuity and
+submit up to 64 adjacent pages as borrowed I/O slices. This bounds each
+request to 256 KiB of page data without copying payloads. Single pages use
+write_all. Retry interruptions and advance by the exact byte count after
+a short vectored write, including a partial page. Zero progress fails.
+Batch counts describe logical requests. Actual syscall counts depend on
+platform support and short writes.
+
+Keep log encoding, sync order, error classification and recovery's explicit
+page seeks. A batch is not atomic. The synced redo log still covers partial
+database writes. Cap the submitted prefix before an injected interruption.
+Tests cover short writes, interruption, zero progress, discontinuities and
+the exact file prefix after 63, 64 and 65 pages. Indexed growth interrupted
+at those counts reopens twice with row, index and ownership checks. These
+are fault injections, not physical power-loss tests.
+
+### Release comparison
+
+Run M87's profile_milestone87 commands on the M88 release test binary
+(34f0735 main) and M89. Keep syncs enabled. Alternate order across four
+pairs, M89 first on odd pairs. Enable profiling for pairs 2 and 3 only.
+Each pass has eight changing and eight stable histories at 2,048 rows
+per table. Check all 12 publications after reopen and sum just the eight
+update times for each history. All 1,536 publications passed. All 384
+recorded publication pairs matched on frame counts, WAL bytes, seeks and
+relocation counts. This checks WAL volume, not bytewise log identity.
+
+| Eight updates | M88 | M89 |
+|---|---:|---:|
+| Changing logical writes | 14,621 | 232 |
+| Stable logical writes | 14,386 | 252 |
+| Changing seeks | 16 | 16 |
+| Stable seeks | 48 | 48 |
+| Changing database write interval, recorded ms | 22.84 | 6.39 |
+| Stable database write interval, recorded ms | 23.41 | 5.25 |
+| Changing wall, profiling off, pair 1 ms | 270.33 | 232.60 |
+| Changing wall, profiling off, pair 4 ms | 320.21 | 305.15 |
+| Stable wall, profiling off, pair 1 ms | 210.52 | 189.23 |
+| Stable wall, profiling off, pair 4 ms | 278.21 | 258.44 |
+
+M88 issues one logical write per frame. Recorded rows are medians over
+16 histories per mode. Database write time excludes database sync and
+fell by 72% and 78% respectively. Each wall row is a median of eight
+histories. Both profiling-off pairs favored batching. Total times varied
+substantially and the first recorded pair was slower overall despite
+faster writes. Sparse workloads without adjacent pages cannot batch.
