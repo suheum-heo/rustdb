@@ -1893,7 +1893,7 @@ mod tests {
                         assert!(p.relocate_cross_page <= p.relocate_moved);
                         saw_relocation |= p.relocate_same + p.relocate_moved > 0;
                         println!(
-                            "m87 rows={count} sample={sample_number} cycle={cycle} stable={stable} wall={wall} same={} moved={} cross={} frames={} bytes={} apply={} update_indexes={} update_relocate={} relocate_delete={} relocate_place={} relocate_links={} relocate_free={} relocate_indexes={} wal_encode={} wal_write={} wal_sync={} db_write={} db_sync={} wal_clear={} page_seal={} seeks={}",
+                            "m87 rows={count} sample={sample_number} cycle={cycle} stable={stable} wall={wall} same={} moved={} cross={} frames={} bytes={} apply={} update_indexes={} update_relocate={} relocate_delete={} relocate_place={} relocate_links={} relocate_free={} relocate_indexes={} wal_encode={} wal_write={} wal_sync={} db_write={} db_sync={} wal_clear={} page_seal={} seeks={} batches={}",
                             p.relocate_same,
                             p.relocate_moved,
                             p.relocate_cross_page,
@@ -1914,7 +1914,8 @@ mod tests {
                             p.db_sync.as_nanos(),
                             p.wal_clear.as_nanos(),
                             p.page_seal.as_nanos(),
-                            p.checkpoint_seeks
+                            p.checkpoint_seeks,
+                            p.checkpoint_batches
                         );
                     }
                     if recording && stable && cycle % 6 < 4 {
@@ -2679,6 +2680,30 @@ mod tests {
         let (_, loaded) = Store::open(file.path()).unwrap();
         assert_eq!(loaded[0].rows.len(), 2);
         assert_eq!(loaded[0].rows[1].0, 2);
+    }
+
+    #[test]
+    fn replay_indexed_growth_across_checkpoint_batch_boundaries() {
+        let initial = milestone78_initial(512);
+        let expected = milestone78_next(&initial, 0, 512);
+        let indexes = milestone78_indexes();
+        for stop in [63, 64, 65] {
+            let file = TempPath::new();
+            let (mut store, _) = Store::open(file.path()).unwrap();
+            store.publish(&initial).unwrap();
+            drop(store);
+            Store::migrate(file.path()).unwrap();
+            let (mut store, _) = Store::open(file.path()).unwrap();
+            store.publish_indexes(&initial, &indexes).unwrap();
+            store.set_inject(Inject::DuringCheckpoint(stop));
+            let err = store.publish_indexes(&expected, &indexes).unwrap_err();
+            assert!(matches!(err, StepError::AfterCommit(_)));
+            drop(store);
+            for _ in 0..2 {
+                let (mut reopened, loaded) = Store::open(file.path()).unwrap();
+                milestone78_check(&mut reopened, &loaded, &expected);
+            }
+        }
     }
 
     #[test]

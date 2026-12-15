@@ -7,7 +7,7 @@
 //! `PATH.lock` and is acquired before any of that work.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -598,40 +598,67 @@ fn sync_parent(path: &Path) -> Result<(), DbError> {
     })
 }
 
+const CHECKPOINT_BATCH: usize = 64;
+
+fn write_batch(writer: &mut impl Write, mut slices: &mut [IoSlice<'_>]) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    while !slices.is_empty() {
+        match writer.write_vectored(slices) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut slices, n),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn write_checkpoint_pages(
     file: &mut File,
     pages: &[(u32, Page)],
     inject: Option<Inject>,
 ) -> Result<(), StepError> {
-    let mut next = None;
+    // Never submit a page at or beyond an injected interruption.
+    let limit = match inject {
+        Some(Inject::DuringCheckpoint(n)) => (n as usize).min(pages.len()),
+        _ => pages.len(),
+    };
+    let mut slices = [IoSlice::new(&[]); CHECKPOINT_BATCH];
     #[cfg(test)]
-    let mut seeks = 0;
-    for (written, (id, page)) in pages.iter().enumerate() {
-        if inject
-            == Some(Inject::DuringCheckpoint(
-                u32::try_from(written).unwrap_or(u32::MAX),
-            ))
+    let (mut seeks, mut batches) = (0, 0);
+    for run in pages[..limit].chunk_by(|a, b| a.0.checked_add(1) == Some(b.0)) {
+        wal::seek_page(file, run[0].0).map_err(StepError::AfterCommit)?;
+        #[cfg(test)]
         {
-            return Err(StepError::AfterCommit(DbError::Storage(
-                "injected failure during checkpoint".to_string(),
-            )));
+            seeks += 1;
         }
-        // A successful full-page write positions this private file at the
-        // next page. Never assume a cursor position across checkpoints.
-        if next == Some(*id) {
-            wal::write_page_at_cursor(file, page)
-        } else {
+        for batch in run.chunks(CHECKPOINT_BATCH) {
             #[cfg(test)]
             {
-                seeks += 1;
+                batches += 1;
             }
-            wal::write_page(file, *id, page)
+            if let [(_, page)] = batch {
+                wal::write_page_at_cursor(file, page).map_err(StepError::AfterCommit)?;
+                continue;
+            }
+            let buffers = &mut slices[..batch.len()];
+            for (buf, (_, page)) in buffers.iter_mut().zip(batch) {
+                *buf = IoSlice::new(page.as_slice());
+            }
+            write_batch(file, buffers).map_err(|error| {
+                StepError::AfterCommit(DbError::Storage(format!(
+                    "failed to write database file: {error}"
+                )))
+            })?;
         }
-        .map_err(StepError::AfterCommit)?;
-        next = id.checked_add(1);
+    }
+    if limit < pages.len() {
+        return Err(StepError::AfterCommit(DbError::Storage(
+            "injected failure during checkpoint".to_string(),
+        )));
     }
     #[cfg(test)]
-    profile::note_checkpoint_seeks(seeks);
+    profile::note_checkpoint_io(seeks, batches);
     Ok(())
 }
 
@@ -742,6 +769,81 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn batch_retries_interrupts_and_short_writes_across_slices() {
+        struct Short(Vec<u8>, usize);
+        impl Write for Short {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                unreachable!()
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                self.1 += 1;
+                if self.1 == 2 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let start = self.0.len();
+                self.0.extend(bufs.iter().flat_map(|b| b.iter()).take(4));
+                Ok(self.0.len() - start)
+            }
+        }
+        let mut out = Short(Vec::new(), 0);
+        write_batch(
+            &mut out,
+            &mut [IoSlice::new(b"abc"), IoSlice::new(b"defghi")],
+        )
+        .unwrap();
+        assert_eq!(out.0, b"abcdefghi");
+        let mut empty = &mut [][..];
+        assert_eq!(
+            write_batch(&mut empty, &mut [IoSlice::new(b"x")])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WriteZero
+        );
+    }
+
+    #[test]
+    fn checkpoint_batch_boundaries_preserve_the_exact_prefix() {
+        let _guard = profile::enable();
+        let dir = TempDir::new();
+        let path = dir.0.join("batches");
+        let pages: Vec<_> = (0..CHECKPOINT_BATCH * 2 + 3)
+            .map(|i| {
+                let mut page = Page::new();
+                page.as_mut_slice().fill(i as u8);
+                (i as u32, page)
+            })
+            .collect();
+        let expected: Vec<_> = pages
+            .iter()
+            .flat_map(|(_, p)| p.as_slice().iter().copied())
+            .collect();
+        for stop in [
+            CHECKPOINT_BATCH - 1,
+            CHECKPOINT_BATCH,
+            CHECKPOINT_BATCH + 1,
+            pages.len(),
+        ] {
+            let mut file = File::create(&path).unwrap();
+            let result = write_checkpoint_pages(
+                &mut file,
+                &pages,
+                Some(Inject::DuringCheckpoint(stop as u32)),
+            );
+            assert_eq!(fs::read(&path).unwrap(), expected[..stop * PAGE_SIZE]);
+            if stop == pages.len() {
+                result.unwrap();
+                let p = profile::take();
+                assert_eq!((p.checkpoint_seeks, p.checkpoint_batches), (1, 3));
+            } else {
+                assert!(matches!(result, Err(StepError::AfterCommit(_))));
+            }
         }
     }
 
