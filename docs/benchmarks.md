@@ -6123,3 +6123,63 @@ insertion moved from 54.18 to 53.11 ms. The two M87 pairs checked 768
 durable publications after reopen. Changing-key update medians were
 202.21 vs 193.32 ms and stable-key medians 162.52 vs 153.31 ms.
 These controls do not establish a durable write speedup.
+
+## Milestone 95 — Borrow leaf slots for equality and range scans
+
+Use the validated live slots in a borrowed page instead of building a
+temporary vector of all entries. Validate strict order across the entire
+leaf before a bounded scan can finish. Preserve sibling reads, backlinks,
+boundary comparisons, cycle detection and the rightmost check. Result
+vectors and visited sets still allocate. No page, WAL or recovery changes.
+
+At all 254 legal occupancies compare entries and sibling IDs with full
+decoding, including nonzero padding. Check duplicate and decreasing
+entries beyond the upper bound are rejected while an unvisited sibling
+remains uninspected. Existing broken-link and recovery tests pass.
+
+### Release comparison
+
+Compare M94 (a68960d plus the wide-scan harness) with M95. Run six pairs,
+M95 first in pairs 1, 3 and 6. Medians pool five samples per run across
+six runs. Time in-memory B-tree operations including result collection.
+Validate the results against sorted entries outside the timed intervals.
+
+```sh
+cargo test --release --locked --lib profile_milestone94 profile_milestone95 -- --ignored --nocapture --test-threads=1
+```
+
+The M94 workloads use 16,384 probes, four rows per key and equal numbers
+of hits and misses. M95 uses 65,536 entries with 512 rows per key.
+Each wide workload returns all rows across 128 equality queries, 16
+eight-key ranges or one unbounded scan.
+
+| Operation | M94 ms | M95 ms | Reduction |
+|---|---:|---:|---:|
+| Equality, 4,096 entries | 7.041 | 5.901 | 16.2% |
+| Range, 4,096 entries | 7.692 | 6.757 | 12.2% |
+| Equality, 65,536 entries | 9.153 | 8.088 | 11.6% |
+| Range, 65,536 entries | 9.877 | 9.133 | 7.5% |
+| Wide equality | 0.363 | 0.304 | 16.3% |
+| Wide range | 0.291 | 0.240 | 17.3% |
+| Full scan | 0.253 | 0.193 | 24.0% |
+
+Every row improved in all six paired run medians. The unchanged
+descent-only control slowed 2.9% and 3.7% respectively. Leaf ID sums
+matched. These results support faster in-memory reads.
+
+### Durable control
+
+Run profile_milestone87 separately, eight pairs with syncs enabled,
+M95 first in pairs 1, 4, 6 and 7. All 3,072 publications passed reopen
+and model checks. The timed interval covers publication. The changed
+equality lookup runs during verification outside that interval.
+
+With profiling off, pooled medians over 48 histories per build and mode
+rose from 201.68 to 265.68 ms for changing keys and 162.78 to 219.09 ms
+for stable keys. Four of six run medians were slower in each mode.
+With recording enabled in pairs 5 and 6, changing-key apply time was
+111.03 vs 110.87 ms and stable apply 51.60 vs 52.41 ms. The combined
+WAL sync, database sync and log clear medians were 179.01 vs 177.25 ms
+and 180.91 vs 169.48 ms respectively. The uninstrumented slowdown
+remains unexplained. These runs cannot establish its cause or a durable
+performance benefit. The decision rests on the direct read comparisons.

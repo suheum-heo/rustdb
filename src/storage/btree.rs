@@ -2248,6 +2248,35 @@ fn collect_internal(
     Ok(())
 }
 
+// Borrow only live slots. Validate the whole leaf before a bounded scan
+// can stop early, including entries beyond the requested upper bound.
+struct ScanLeaf<'a> {
+    slots: &'a [[u8; ENTRY_LEN]],
+    left: u32,
+    right: u32,
+}
+
+impl<'a> ScanLeaf<'a> {
+    fn new(page: &'a Page, id: u32) -> Result<Self, DbError> {
+        let count = leaf_count(page)?;
+        let bytes = page.as_slice();
+        let (slots, _) = bytes[LEAF_BODY..].as_chunks::<ENTRY_LEN>();
+        let leaf = Self {
+            slots: &slots[..count],
+            left: read_u32(bytes, LEAF_LEFT),
+            right: read_u32(bytes, OFF_NEXT),
+        };
+        require_strict_order(leaf.entries(), id)?;
+        Ok(leaf)
+    }
+
+    fn entries(&self) -> impl DoubleEndedIterator<Item = Entry> + '_ {
+        self.slots
+            .iter()
+            .map(|slot| (read_i64(slot, 0), read_u64(slot, 8)))
+    }
+}
+
 /// Row ids for one integer key, in row-id order.
 ///
 /// A right sibling that this scan follows must point back, and the keys must
@@ -2266,10 +2295,10 @@ pub(crate) fn find_equal(store: &mut dyn Nodes, root: u32, key: i64) -> Result<V
         if !seen.insert(leaf_id) {
             return Err(corrupt(leaf_id));
         }
-        let leaf = decode_leaf(&store.read_node(leaf_id)?)?;
-        require_strict_order(&leaf, leaf_id)?;
+        let page = store.read_node(leaf_id)?;
+        let leaf = ScanLeaf::new(&page, leaf_id)?;
         let mut passed = false;
-        for entry in &leaf.entries {
+        for entry in leaf.entries() {
             if entry.0 == key {
                 out.push(entry.1);
             } else if entry.0 > key {
@@ -2305,10 +2334,10 @@ pub(crate) fn find_range(
         if !seen.insert(leaf_id) {
             return Err(corrupt(leaf_id));
         }
-        let leaf = decode_leaf(&store.read_node(leaf_id)?)?;
-        require_strict_order(&leaf, leaf_id)?;
+        let page = store.read_node(leaf_id)?;
+        let leaf = ScanLeaf::new(&page, leaf_id)?;
         let mut passed = false;
-        for entry in &leaf.entries {
+        for entry in leaf.entries() {
             if low.is_some_and(|key| entry.0 < key) {
                 continue;
             }
@@ -2316,7 +2345,7 @@ pub(crate) fn find_range(
                 passed = true;
                 break;
             }
-            out.push(*entry);
+            out.push(entry);
         }
         match advance_leaf(store, root, leaf_id, &leaf, passed)? {
             Some(next) => leaf_id = next,
@@ -2334,7 +2363,7 @@ fn advance_leaf(
     store: &mut dyn Nodes,
     root: u32,
     leaf_id: u32,
-    leaf: &Leaf,
+    leaf: &ScanLeaf<'_>,
     passed: bool,
 ) -> Result<Option<u32>, DbError> {
     if passed {
@@ -2347,13 +2376,13 @@ fn advance_leaf(
         return Ok(None);
     }
     let next_id = leaf.right;
-    let next = decode_leaf(&store.read_node(next_id)?)?;
-    require_strict_order(&next, next_id)?;
+    let page = store.read_node(next_id)?;
+    let next = ScanLeaf::new(&page, next_id)?;
     if next.left != leaf_id {
         return Err(corrupt(next_id));
     }
-    match (leaf.entries.last(), next.entries.first()) {
-        (Some(last), Some(first)) if cmp_entry(*last, *first) == Ordering::Less => {}
+    match (leaf.entries().next_back(), next.entries().next()) {
+        (Some(last), Some(first)) if cmp_entry(last, first) == Ordering::Less => {}
         _ => return Err(corrupt(next_id)),
     }
     Ok(Some(next_id))
@@ -2374,7 +2403,7 @@ pub(crate) fn stored_key_span(
     let min = leftmost(store, root)?.0;
     let leaf_id = rightmost_leaf(store, root)?;
     let leaf = decode_leaf(&store.read_node(leaf_id)?)?;
-    require_strict_order(&leaf, leaf_id)?;
+    require_strict_order(leaf.entries.iter().copied(), leaf_id)?;
     let Some(max) = leaf.entries.last().map(|entry| entry.0) else {
         return Err(corrupt(leaf_id));
     };
@@ -3207,15 +3236,15 @@ pub(crate) fn leftmost_leaf_id(store: &mut dyn Nodes, root: u32) -> Result<u32, 
     leftmost_leaf(store, root)
 }
 
-fn require_strict_order(leaf: &Leaf, leaf_id: u32) -> Result<(), DbError> {
+fn require_strict_order(entries: impl Iterator<Item = Entry>, leaf_id: u32) -> Result<(), DbError> {
     let mut previous = None;
-    for entry in &leaf.entries {
+    for entry in entries {
         if let Some(prev) = previous
-            && cmp_entry(*entry, prev) != Ordering::Greater
+            && cmp_entry(entry, prev) != Ordering::Greater
         {
             return Err(corrupt(leaf_id));
         }
-        previous = Some(*entry);
+        previous = Some(entry);
     }
     Ok(())
 }
@@ -4060,6 +4089,94 @@ mod tests {
             model.remove(&(-7, row));
         }
         assert_tree(&mut store, root, &model, production());
+    }
+
+    #[test]
+    #[ignore = "release multi-leaf equality and range scans"]
+    fn profile_milestone95() {
+        let entries: Vec<Entry> = (0..65536u64)
+            .map(|i| ((i / 512) as i64 - 64, i + 1))
+            .collect();
+        let (mut store, root) = fill(production(), &entries);
+        assert_eq!(validate(&mut store, root, production()).unwrap(), entries);
+        for sample in 0..5 {
+            let start = std::time::Instant::now();
+            let found: Vec<_> = (-64..64)
+                .map(|key| find_equal(&mut store, root, key).unwrap())
+                .collect();
+            let equal = start.elapsed().as_nanos();
+            for (ids, group) in found.iter().zip(entries.as_chunks::<512>().0) {
+                assert!(ids.iter().copied().eq(group.iter().map(|e| e.1)));
+            }
+            let start = std::time::Instant::now();
+            let ranges: Vec<_> = (-64..64)
+                .step_by(8)
+                .map(|key| find_range(&mut store, root, Some(key), Some(key + 7)).unwrap())
+                .collect();
+            let range = start.elapsed().as_nanos();
+            assert!(ranges.into_iter().flatten().eq(entries.iter().copied()));
+            let start = std::time::Instant::now();
+            let all = find_range(&mut store, root, None, None).unwrap();
+            let full = start.elapsed().as_nanos();
+            assert_eq!(all, entries);
+            println!("\nm95 sample={sample} equal={equal} range={range} full={full}");
+        }
+    }
+
+    #[test]
+    fn borrowed_scan_matches_decode_at_every_occupancy() {
+        for count in 1..=LEAF_MAX {
+            let leaf = Leaf {
+                left: 13,
+                right: 29,
+                entries: (0..count)
+                    .map(|i| {
+                        (
+                            if i < count / 2 { i64::MIN } else { i64::MAX },
+                            u64::MAX - count as u64 + i as u64,
+                        )
+                    })
+                    .collect(),
+            };
+            let mut page = encode_leaf(42, &leaf).unwrap();
+            page.as_mut_slice()[LEAF_BODY + count * ENTRY_LEN..LEAF_LEFT].fill(0xff);
+            let decoded = decode_leaf(&page).unwrap();
+            let view = ScanLeaf::new(&page, 42).unwrap();
+            assert_eq!((view.left, view.right), (decoded.left, decoded.right));
+            assert!(view.entries().eq(decoded.entries));
+        }
+    }
+
+    #[test]
+    fn bounded_scans_check_the_tail_but_skip_unvisited_siblings() {
+        let mut store = Mem::new();
+        let leaf = Leaf {
+            left: 0,
+            right: 99,
+            entries: vec![(1, 1), (2, 2), (3, 3), (3, 4)],
+        };
+        store.pages.insert(1, encode_leaf(1, &leaf).unwrap());
+        assert_eq!(find_equal(&mut store, 1, 1).unwrap(), [1]);
+        assert_eq!(find_range(&mut store, 1, None, Some(1)).unwrap(), [(1, 1)]);
+        for bad in [(3, 3), (3, 2), (2, 9)] {
+            patch_leaf_entry(
+                store.pages.get_mut(&1).unwrap(),
+                3,
+                Some(bad.0),
+                Some(bad.1),
+            )
+            .unwrap();
+            assert_eq!(
+                find_equal(&mut store, 1, 1).unwrap_err().to_string(),
+                corrupt(1).to_string()
+            );
+            assert_eq!(
+                find_range(&mut store, 1, None, Some(1))
+                    .unwrap_err()
+                    .to_string(),
+                corrupt(1).to_string()
+            );
+        }
     }
 
     #[test]
