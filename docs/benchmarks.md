@@ -6019,3 +6019,54 @@ while overall index maintenance rose from 68.38 to 69.49 ms. Recorded
 wall time rose in both changing (245.89 to 286.09 ms) and stable
 (179.61 to 214.09 ms) histories. Stable updates have no index mutations.
 The repeatable tree gain supports the change. Store results remain noisy.
+
+## Milestone 93 — Avoid temporary entry vectors on fitting index inserts
+
+Validate the terminal leaf header and count, then binary-search fixed-size
+slots using the existing signed key and unsigned row ID comparison. If
+there is room, build a fresh page with the live prefix, new pair, suffix
+and both sibling links. Rebuild the header and clear unused bytes as in
+encode_leaf. Full leaves still decode the vector for splitting. Parent
+updates, page and WAL formats, synchronization and recovery are unchanged.
+
+Exercise insert_at for every resulting leaf size from 2 through 254 and
+every insertion slot. All 32,384 cases compare the returned minimum and
+the complete page with the reference encoder. Inputs include extreme
+keys, repeated keys, high row IDs, nonzero padding and sibling links.
+Check duplicate errors and corrupt headers leave the page untouched at
+one entry, one short of full and full occupancy.
+
+### Release measurements
+
+Compare M92 (1975106) with M93 using the M86 tree and M87 store tests.
+Run six pairs, M93 first in pairs 1, 3 and 6. Enable store recording
+only in pairs 2 and 3. Keep all durable syncs enabled.
+
+```sh
+RUSTDB_PROFILE_ENABLED=0 cargo test --release --locked --lib profile_milestone86_insert profile_milestone87 -- --ignored --nocapture --test-threads=1
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib profile_milestone86_insert profile_milestone87 -- --ignored --nocapture --test-threads=1
+```
+
+Time tree construction with ascending IDs and keys modulo seven. Check
+sorted contents and page ownership after timing. At 2,048 rows per table,
+sum eight updates per store history and reopen after all 12 publications.
+All 120 trees and 2,304 publications passed. Tree page counts matched.
+The 384 paired recorded publications matched on WAL volume, frames, seeks,
+batches, relocation counts and repair counts.
+
+| Profiling off, pooled median ms | M92 | M93 | Faster run medians |
+|---|---:|---:|---:|
+| Build 4,096-entry tree | 2.642 | 1.916 | 3/4 |
+| Build 65,536-entry tree | 65.401 | 52.235 | 4/4 |
+| Store changing keys | 264.327 | 266.624 | 2/4 |
+| Store stable keys | 214.464 | 220.755 | 2/4 |
+
+Each tree median pools 20 samples and each store median pools 32
+histories per version. Large-tree run medians ranged from 64.20 to
+68.42 ms before and 50.88 to 53.57 ms after. The pooled median fell
+20.1%. With recording enabled, changing-key index insertion fell from
+26.55 to 17.77 ms in pair 2 and 25.42 to 17.45 ms in pair 3. Across
+16 recorded histories per build the insertion median fell from 26.16 to
+17.71 ms. Profiling-off store wall medians rose 0.9% with changing keys
+and 2.9% with stable keys. Stable updates do no index mutation. These
+results support faster insertion without establishing an overall store gain.
