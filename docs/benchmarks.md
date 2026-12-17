@@ -6183,3 +6183,65 @@ WAL sync, database sync and log clear medians were 179.01 vs 177.25 ms
 and 180.91 vs 169.48 ms respectively. The uninstrumented slowdown
 remains unexplained. These runs cannot establish its cause or a durable
 performance benefit. The decision rests on the direct read comparisons.
+
+## Milestone 96 — Investigate the M95 publication slowdown
+
+The earlier 56–64 ms gap in pooled publication medians did not reproduce
+under closer pairing. Keep M95. This milestone adds a test-only checkpoint
+profile and makes no change to production storage behavior.
+
+### Method
+
+The M95 timing window ends before reopen and verification exercise the
+changed equality scan. To reduce drift between binaries, run just one
+changing and one stable history per invocation. Use M94 (a68960d) and
+M95 (9139b33) with the same M96 src/storage/store.rs test harness. This
+file was identical across those two revisions before instrumentation.
+The M96 checkout supplies the instrumented M95 version. To reproduce the
+baseline, copy its store.rs into a separate M94 source export.
+
+```sh
+RUSTDB_SAMPLE=0 RUSTDB_CHECKPOINT_PROFILE=1 cargo test --release --locked --lib profile_milestone96 -- --ignored --nocapture --test-threads=1
+```
+
+Build both binaries before timing. For sample i from 0 through 23, run
+mode i modulo 2 then the opposite mode. Mode 0 disables profiling.
+Mode 1 enables timers only around Pager::checkpoint, excluding per-row
+instrumentation. Both modes keep all syncs enabled. Run M95 first when
+(floor(i / 2) + mode) is odd. Within each invocation stable keys run
+first for odd samples. When i modulo 4 is 0 or 3, repeat the pair using
+M95 for both labels as a control. All runs are sequential.
+
+For each history at 2,048 rows per table, sum the eight updates and
+exclude subset deletes and refills. All 3,456 publications across 144
+invocations passed reopen and model checks. All 864 checkpoint-profiled
+pairs matched on WAL lengths, frame counts, seeks and batches.
+
+### Results
+
+Times in ms. Compute the difference within each pair before taking the
+median. Positive values mean M95 was slower. Individual version medians
+do not necessarily subtract to the paired median.
+
+| Mode and keys | M94 | M95 | Paired difference | M95 slower |
+|---|---:|---:|---:|---:|
+| Off, changing | 257.27 | 254.33 | +0.35 | 13/24 |
+| Off, stable | 216.50 | 218.58 | −0.52 | 12/24 |
+| Checkpoint, changing | 258.25 | 263.16 | −0.08 | 12/24 |
+| Checkpoint, stable | 220.36 | 215.94 | −2.48 | 9/24 |
+
+With profiling off, the median absolute difference across identical M95
+runs was 9.15 ms changing and 6.52 ms stable (12 pairs each). Between
+versions it was 6.91 and 9.69 ms. Large individual differences remained.
+
+In checkpoint mode, subtract the combined WAL sync, database sync and
+WAL clear interval from each history. WAL clear includes truncate and
+sync. The median absolute paired difference fell from 9.48 to 3.82 ms
+changing and from 10.27 to 2.18 ms stable. These stages explain much
+of the variation in this experiment. The original uninstrumented runs
+cannot identify their own cause. This sample does not rule out smaller
+effects or establish tail latency on other storage devices.
+
+The ordinary regression test exercises the checkpoint-only mode with
+48 rows per table. It requires nonempty measured logs, zero apply and
+index timers, and disjoint checkpoint stages within publication time.

@@ -113,6 +113,8 @@ pub(crate) struct Store {
     state: Snapshot,
     fence: Option<DbError>,
     inject: Option<Inject>,
+    #[cfg(test)]
+    profile_checkpoint: bool,
 }
 
 impl std::fmt::Debug for Store {
@@ -134,6 +136,8 @@ impl Store {
                 state,
                 fence: None,
                 inject: None,
+                #[cfg(test)]
+                profile_checkpoint: false,
             },
             images,
         ))
@@ -483,13 +487,19 @@ impl Store {
         let Some(prepared) = prepared else {
             return Ok(());
         };
-        match self.pager.checkpoint(
+        // M96 excludes per-row instrumentation while timing durable I/O.
+        #[cfg(test)]
+        let checkpoint_profile = self.profile_checkpoint.then(profile::enable);
+        let result = self.pager.checkpoint(
             prepared.pages,
             prepared.page_count,
             nonce,
             base_commit,
             self.inject.take(),
-        ) {
+        );
+        #[cfg(test)]
+        drop(checkpoint_profile);
+        match result {
             Ok(()) => {
                 let _install = profile::Timer::new(|p| &mut p.snapshot_install);
                 self.state = prepared.snapshot;
@@ -1795,17 +1805,36 @@ mod tests {
 
     fn milestone79_cycles(count: u64, samples: usize) {
         let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
-        indexed_cycles(count, samples, recording, false);
+        indexed_cycles(count, 0..samples, CycleProfile::standard(recording), false);
     }
 
-    fn indexed_cycles(count: u64, samples: usize, recording: bool, detailed: bool) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum CycleProfile {
+        Off,
+        Full,
+        Checkpoint,
+    }
+
+    impl CycleProfile {
+        fn standard(recording: bool) -> Self {
+            if recording { Self::Full } else { Self::Off }
+        }
+    }
+
+    fn indexed_cycles(
+        count: u64,
+        samples: std::ops::Range<usize>,
+        mode: CycleProfile,
+        detailed: bool,
+    ) {
+        let recording = mode == CycleProfile::Full;
         let _phases = profile::enable();
         if detailed {
             assert!(!profile::sync_suspended());
         }
         let mut saw_relocation = false;
         let indexes = milestone78_indexes();
-        for sample_number in 0..samples {
+        for sample_number in samples {
             for stable in if sample_number % 2 == 0 {
                 [false, true]
             } else {
@@ -1841,6 +1870,7 @@ mod tests {
                             }
                         }
                     }
+                    store.profile_checkpoint = mode == CycleProfile::Checkpoint;
                     profile::reset();
                     profile::set_enabled(recording);
                     let start = std::time::Instant::now();
@@ -1922,7 +1952,19 @@ mod tests {
                     if recording && stable && cycle % 6 < 4 {
                         assert_eq!((p.mutation_inserts, p.mutation_deletes), (0, 0));
                     }
-                    if !recording {
+                    if mode == CycleProfile::Checkpoint {
+                        assert_eq!(p.apply, std::time::Duration::ZERO);
+                        assert_eq!(p.update_indexes, std::time::Duration::ZERO);
+                        assert!(p.frames > 0 && p.wal_bytes > 0);
+                        let checkpoint = p.wal_encode
+                            + p.wal_write
+                            + p.wal_sync
+                            + p.db_write
+                            + p.db_sync
+                            + p.wal_clear;
+                        assert!(checkpoint.as_nanos() <= wall);
+                    }
+                    if mode == CycleProfile::Off {
                         assert_eq!(p, Default::default());
                     }
                     drop(store);
@@ -1941,15 +1983,32 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_only_profile_excludes_row_timers() {
+        indexed_cycles(48, 1..2, CycleProfile::Checkpoint, true);
+    }
+
+    #[test]
+    #[ignore = "one paired durable history for interleaved build comparisons"]
+    fn profile_milestone96() {
+        let sample = std::env::var("RUSTDB_SAMPLE").map_or(0, |s| s.parse::<usize>().unwrap());
+        let mode = if std::env::var("RUSTDB_CHECKPOINT_PROFILE").as_deref() == Ok("1") {
+            CycleProfile::Checkpoint
+        } else {
+            CycleProfile::Off
+        };
+        indexed_cycles(2048, sample..sample + 1, mode, true);
+    }
+
+    #[test]
     fn relocation_profile_covers_durable_indexed_updates() {
-        indexed_cycles(48, 1, true, true);
+        indexed_cycles(48, 0..1, CycleProfile::Full, true);
     }
 
     #[test]
     #[ignore = "durable relocation and checkpoint timing across paired indexed histories"]
     fn profile_milestone87() {
         let recording = std::env::var("RUSTDB_PROFILE_ENABLED").as_deref() == Ok("1");
-        indexed_cycles(2048, 8, recording, true);
+        indexed_cycles(2048, 0..8, CycleProfile::standard(recording), true);
     }
 
     #[test]
