@@ -2627,10 +2627,11 @@ fn insert_at(
     }
     let page = store.read_node(id)?;
     if page_type(&page)? == TYPE_INDEX_LEAF {
-        let mut leaf = decode_leaf(&page)?;
-        match leaf
-            .entries
-            .binary_search_by(|item| cmp_entry(*item, entry))
+        let count = leaf_count(&page)?;
+        // Search by decoded values. Little-endian bytes do not sort in key order.
+        let (slots, _) = page.as_slice()[LEAF_BODY..].as_chunks::<ENTRY_LEN>();
+        let index = match slots[..count]
+            .binary_search_by(|slot| cmp_entry((read_i64(slot, 0), read_u64(slot, 8)), entry))
         {
             Ok(_) => {
                 return Err(DbError::Internal(format!(
@@ -2638,12 +2639,23 @@ fn insert_at(
                     entry.0, entry.1
                 )));
             }
-            Err(index) => leaf.entries.insert(index, entry),
-        }
-        if leaf.entries.len() <= limits.leaf_max {
-            let minimum = leaf.entries[0];
-            store.write_node(id, encode_leaf(id, &leaf)?)?;
+            Err(index) => index,
+        };
+        if count < limits.leaf_max && count < LEAF_MAX {
+            let updated = leaf_with_entry(id, &page, count, index, entry);
+            let minimum = (
+                read_i64(updated.as_slice(), LEAF_BODY),
+                read_u64(updated.as_slice(), LEAF_BODY + 8),
+            );
+            store.write_node(id, updated)?;
             return Ok(Inserted::Fit { minimum });
+        }
+        let mut leaf = decode_leaf(&page)?;
+        leaf.entries.insert(index, entry);
+        if leaf.entries.len() <= limits.leaf_max {
+            return Err(DbError::Internal(
+                "leaf exceeds the page capacity".to_string(),
+            ));
         }
         let right_id = alloc_page(store)?;
         let split_at = limits.leaf_max / 2;
@@ -3290,6 +3302,25 @@ fn encode_leaf(id: u32, leaf: &Leaf) -> Result<Page, DbError> {
     write_u32(bytes, OFF_NEXT, leaf.right);
     write_u32(bytes, LEAF_LEFT, leaf.left);
     Ok(page)
+}
+
+// Rebuild the header and padding just as encode_leaf does. The insertion
+// slot can be one past the last live entry.
+fn leaf_with_entry(id: u32, page: &Page, count: usize, index: usize, entry: Entry) -> Page {
+    debug_assert!(count < LEAF_MAX && index <= count);
+    let src = page.as_slice();
+    let mut result = blank(TYPE_INDEX_LEAF, id);
+    let dst = result.as_mut_slice();
+    let start = LEAF_BODY + index * ENTRY_LEN;
+    let end = LEAF_BODY + count * ENTRY_LEN;
+    write_u16(dst, LEAF_COUNT, (count + 1) as u16);
+    dst[LEAF_BODY..start].copy_from_slice(&src[LEAF_BODY..start]);
+    write_i64(dst, start, entry.0);
+    write_u64(dst, start + 8, entry.1);
+    dst[start + ENTRY_LEN..end + ENTRY_LEN].copy_from_slice(&src[start..end]);
+    write_u32(dst, OFF_NEXT, read_u32(src, OFF_NEXT));
+    write_u32(dst, LEAF_LEFT, read_u32(src, LEAF_LEFT));
+    result
 }
 
 // The caller validated the count and found a matching slot. Copy only
@@ -5414,6 +5445,68 @@ mod tests {
         assert!(error.to_string().contains("internal write"), "{error}");
         let error = insert(&mut probe(true), root, 7, 6, small()).unwrap_err();
         assert!(error.to_string().contains("corrupt"), "{error}");
+    }
+
+    #[test]
+    fn fitting_insert_matches_reencoding_at_every_size_and_slot() {
+        let mut store = Mem::new();
+        for size in 2..=LEAF_MAX {
+            let mut leaf = Leaf {
+                left: 71,
+                right: 93,
+                entries: (0..size)
+                    .map(|i| {
+                        let key = if i < size / 2 { i64::MIN } else { i64::MAX };
+                        (key, u64::MAX - size as u64 + i as u64 + 1)
+                    })
+                    .collect(),
+            };
+            let expected = encode_leaf(42, &leaf).unwrap();
+            for slot in 0..size {
+                let entry = leaf.entries.remove(slot);
+                let mut input = encode_leaf(42, &leaf).unwrap();
+                input.as_mut_slice()[LEAF_BODY + (size - 1) * ENTRY_LEN..LEAF_LEFT].fill(0xa5);
+                store.pages.insert(42, input);
+                leaf.entries.insert(slot, entry);
+                let result = insert_at(&mut store, 42, entry, production(), 0).unwrap();
+                assert!(matches!(result,Inserted::Fit{minimum} if minimum==leaf.entries[0]));
+                assert_eq!(
+                    store.pages[&42].as_slice(),
+                    expected.as_slice(),
+                    "size={size} slot={slot}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_insert_and_bad_leaf_headers_leave_pages_untouched() {
+        for count in [1, LEAF_MAX - 1, LEAF_MAX] {
+            let mut store = Mem::new();
+            let leaf = Leaf {
+                left: 0,
+                right: 0,
+                entries: (1..=count as u64).map(|id| (7, id)).collect(),
+            };
+            let page = encode_leaf(1, &leaf).unwrap();
+            store.pages.insert(1, page.clone());
+            let err = insert(&mut store, 1, 7, count as u64, production()).unwrap_err();
+            assert!(err.to_string().contains("duplicate index entry"));
+            assert_eq!(store.pages[&1].as_slice(), page.as_slice());
+            for (offset, value) in [
+                (LEAF_COUNT, 0),
+                (LEAF_COUNT, LEAF_MAX as u16 + 1),
+                (LEAF_COUNT + 2, 1),
+                (OFF_SLOTS, 1),
+            ] {
+                let mut bad = page.clone();
+                write_u16(bad.as_mut_slice(), offset, value);
+                store.pages.insert(1, bad.clone());
+                let err = insert(&mut store, 1, 8, 1, production()).unwrap_err();
+                assert_eq!(err.to_string(), corrupt(1).to_string());
+                assert_eq!(store.pages[&1].as_slice(), bad.as_slice());
+            }
+        }
     }
 
     #[test]
