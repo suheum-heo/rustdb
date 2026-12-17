@@ -2428,8 +2428,7 @@ pub(crate) fn height(store: &mut dyn Nodes, root: u32) -> Result<u32, DbError> {
         if page_type(&page)? == TYPE_INDEX_LEAF {
             return Ok(levels);
         }
-        let node = decode_internal(&page)?;
-        id = node.children[0];
+        id = validated_leftmost_child(&page)?;
         levels = levels.saturating_add(1);
         if levels > 64 {
             return Err(corrupt(id));
@@ -3035,13 +3034,7 @@ fn path_to_leaf(
         if page_type(&page)? == TYPE_INDEX_LEAF {
             return Ok((path, id));
         }
-        let node = decode_internal(&page)?;
-        let child_index = child_slot(&node.keys, probe);
-        let child = node
-            .children
-            .get(child_index)
-            .copied()
-            .ok_or_else(|| corrupt(id))?;
+        let (child_index, child) = routed_child(&page, probe)?;
         path.push((id, child_index));
         id = child;
     }
@@ -3176,8 +3169,7 @@ fn find_leaf(store: &mut dyn Nodes, root: u32, probe: Entry) -> Result<u32, DbEr
         if page_type(&page)? == TYPE_INDEX_LEAF {
             return Ok(id);
         }
-        let node = decode_internal(&page)?;
-        id = node.children[child_slot(&node.keys, probe)];
+        id = routed_child(&page, probe)?.1;
     }
     Err(corrupt(root))
 }
@@ -3189,8 +3181,7 @@ fn rightmost_leaf(store: &mut dyn Nodes, root: u32) -> Result<u32, DbError> {
         if page_type(&page)? == TYPE_INDEX_LEAF {
             return Ok(id);
         }
-        let node = decode_internal(&page)?;
-        id = node.children[node.children.len() - 1];
+        id = internal_child(&page, validated_children(&page)?.1);
     }
     Err(corrupt(root))
 }
@@ -3405,18 +3396,37 @@ fn internal_count(page: &Page) -> Result<usize, DbError> {
     Ok(count)
 }
 
-// A minimum lookup needs no separator values. Match decode_internal's
-// child checks even for pointers outside the selected path.
-fn validated_leftmost_child(page: &Page) -> Result<u32, DbError> {
+fn internal_child(page: &Page, slot: usize) -> u32 {
+    read_u32(page.as_slice(), INTERNAL_LEFTMOST + slot * SEPARATOR_LEN)
+}
+
+// Validate every pointer, including off-path children. Return the first
+// child and separator count so leftmost walks can reuse the initial read.
+fn validated_children(page: &Page) -> Result<(u32, usize), DbError> {
     let count = internal_count(page)?;
-    let bytes = page.as_slice();
-    let first = read_u32(bytes, INTERNAL_LEFTMOST);
-    if first == 0
-        || (1..=count).any(|i| read_u32(bytes, INTERNAL_LEFTMOST + i * SEPARATOR_LEN) == 0)
-    {
-        return Err(corrupt(read_u32(bytes, OFF_ID)));
+    let first = internal_child(page, 0);
+    if first == 0 || (1..=count).any(|i| internal_child(page, i) == 0) {
+        return Err(corrupt(read_u32(page.as_slice(), OFF_ID)));
     }
-    Ok(first)
+    Ok((first, count))
+}
+
+fn validated_leftmost_child(page: &Page) -> Result<u32, DbError> {
+    Ok(validated_children(page)?.0)
+}
+
+fn routed_child(page: &Page, probe: Entry) -> Result<(usize, u32), DbError> {
+    let (_, separators) = validated_children(page)?;
+    let bytes = page.as_slice();
+    // Preserve child_slot's first-greater rule even on unsorted separators.
+    let slot = (0..separators)
+        .position(|i| {
+            let offset = INTERNAL_LEFTMOST + 4 + i * SEPARATOR_LEN;
+            let key = (read_i64(bytes, offset), read_u64(bytes, offset + 8));
+            cmp_entry(probe, key) == Ordering::Less
+        })
+        .unwrap_or(separators);
+    Ok((slot, internal_child(page, slot)))
 }
 
 fn decode_internal(page: &Page) -> Result<Internal, DbError> {
@@ -3590,6 +3600,42 @@ mod tests {
     }
 
     #[test]
+    fn encoded_child_routing_matches_full_decode_at_every_fanout() {
+        for count in 1..=INTERNAL_MAX {
+            let mut node = Internal {
+                keys: (0..count)
+                    .map(|i| ((i / 4) as i64 - 25, (i as u64 + 1) * 256))
+                    .collect(),
+                children: (1..=count as u32 + 1).rev().collect(),
+            };
+            for unsorted in [false, true] {
+                if unsorted {
+                    node.keys.reverse();
+                }
+                let page = encode_internal(42, &node).unwrap();
+                let decoded = decode_internal(&page).unwrap();
+                assert_eq!(
+                    internal_child(&page, validated_children(&page).unwrap().1),
+                    *decoded.children.last().unwrap()
+                );
+                let extremes = [(i64::MIN, 0), (i64::MAX, u64::MAX)];
+                for probe in decoded
+                    .keys
+                    .iter()
+                    .flat_map(|&(key, id)| [(key, id - 1), (key, id), (key, id + 1)])
+                    .chain(extremes)
+                {
+                    let index = child_slot(&decoded.keys, probe);
+                    assert_eq!(
+                        routed_child(&page, probe).unwrap(),
+                        (index, decoded.children[index])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn leftmost_child_matches_decode_and_rejects_every_zero_pointer() {
         for count in 1..=INTERNAL_MAX {
             let node = Internal {
@@ -3605,6 +3651,10 @@ mod tests {
                 let mut bad = page.clone();
                 write_u32(bad.as_mut_slice(), INTERNAL_LEFTMOST + i * SEPARATOR_LEN, 0);
                 let expected = decode_internal(&bad).err().expect("zero child");
+                assert_eq!(
+                    routed_child(&bad, (i64::MIN, 0)).unwrap_err().to_string(),
+                    expected.to_string()
+                );
                 assert_eq!(
                     validated_leftmost_child(&bad).unwrap_err().to_string(),
                     expected.to_string()
@@ -3622,6 +3672,7 @@ mod tests {
                 let mut bad = page.clone();
                 write_u16(bad.as_mut_slice(), offset, value);
                 assert!(validated_leftmost_child(&bad).is_err());
+                assert!(routed_child(&bad, (0, 0)).is_err());
             }
         }
     }
@@ -5394,6 +5445,62 @@ mod tests {
         .err()
         .expect("oversized internal node");
         assert!(error.to_string().contains("capacity"), "{error}");
+    }
+
+    #[test]
+    #[ignore = "release comparison of internal descent and complete index lookups"]
+    fn profile_milestone94() {
+        use std::time::Instant;
+        for n in [4096u64, 65536] {
+            let entries: Vec<_> = (0..n)
+                .map(|i| ((i / 4) as i64 * 2 - (n / 4) as i64, i + 1))
+                .collect();
+            let (mut store, root) = fill(production(), &entries);
+            assert_eq!(validate(&mut store, root, production()).unwrap(), entries);
+            let depth = height(&mut store, root).unwrap();
+            let keys: Vec<_> = (0..16384u64)
+                .map(|i| ((i * 7919) % (n / 2)) as i64 - (n / 4) as i64)
+                .collect();
+            let model = |key: i64| {
+                let start = entries.partition_point(|e| e.0 < key);
+                let end = entries.partition_point(|e| e.0 <= key);
+                &entries[start..end]
+            };
+            let expected: Vec<Vec<_>> = keys
+                .iter()
+                .map(|&key| model(key).iter().map(|e| e.1).collect())
+                .collect();
+            for sample in 0..5 {
+                let start = Instant::now();
+                let leaves: Vec<_> = keys
+                    .iter()
+                    .map(|&key| find_leaf(&mut store, root, (key, 0)).unwrap())
+                    .collect();
+                let descent = start.elapsed().as_nanos();
+                let start = Instant::now();
+                let found: Vec<_> = keys
+                    .iter()
+                    .map(|&key| find_equal(&mut store, root, key).unwrap())
+                    .collect();
+                let equal = start.elapsed().as_nanos();
+                assert_eq!(found, expected);
+                let start = Instant::now();
+                let ranges: Vec<_> = keys
+                    .iter()
+                    .map(|&key| find_range(&mut store, root, Some(key), Some(key + 3)).unwrap())
+                    .collect();
+                let range = start.elapsed().as_nanos();
+                for (&key, rows) in keys.iter().zip(ranges) {
+                    let lo = entries.partition_point(|e| e.0 < key);
+                    let hi = entries.partition_point(|e| e.0 <= key + 3);
+                    assert_eq!(rows, entries[lo..hi]);
+                }
+                let checksum: u64 = leaves.iter().map(|&id| u64::from(id)).sum();
+                println!(
+                    "\nm94 rows={n} depth={depth} sample={sample} descent={descent} equal={equal} range={range} checksum={checksum}"
+                );
+            }
+        }
     }
 
     #[test]

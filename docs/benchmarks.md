@@ -6070,3 +6070,56 @@ histories per version. Large-tree run medians ranged from 64.20 to
 17.71 ms. Profiling-off store wall medians rose 0.9% with changing keys
 and 2.9% with stable keys. Stable updates do no index mutation. These
 results support faster insertion without establishing an overall store gain.
+
+## Milestone 94 — Route probes without allocating internal-node vectors
+
+Read separators directly for equality and lower-bound range descent and
+for the path recorded by bulk deletion. Validate the header and every
+child ID before choosing a child. Keep the first-greater comparison of
+signed key and unsigned row ID, including on unsorted input. Rightmost
+and height walks use the same pointer checks. The recorded path still
+owns its path vector. Structural edits still use full decoding. Page and
+WAL formats, checkpointing and recovery are unchanged.
+
+Compare against full decoding at every internal occupancy with ordered
+and reversed separators, probes on both sides of each separator and
+exact matches. Check every zero child position and malformed headers.
+
+### Release comparison
+
+Add the profile_milestone94 harness to M93 (4595462) for the baseline.
+Run six pairs with M94 first in pairs 1, 3 and 6. Use the third command
+only in the first two pairs, with syncs enabled.
+
+```sh
+cargo test --release --locked --lib profile_milestone94 -- --ignored --nocapture --test-threads=1
+cargo test --release --locked --lib profile_milestone83_tree profile_milestone86_insert -- --ignored --nocapture --test-threads=1
+RUSTDB_PROFILE_ENABLED=0 cargo test --release --locked --lib profile_milestone87 -- --ignored --nocapture --test-threads=1
+```
+
+Each in-memory tree has four rows per even key. Use 16,384 deterministic
+probes per sample with equal numbers of hits and misses. Time descent,
+complete equality and inclusive ranges from key to key + 3 independently.
+Check complete results against the sorted input outside the timer. Leaf ID
+sums matched across builds. Each median pools five samples per run across
+six runs. Complete lookups include result collection. They exclude SQL,
+disk access and tree construction.
+
+| Entries | Operation | M93 ms | M94 ms | Reduction |
+|---:|---|---:|---:|---:|
+| 4,096 | Descent | 3.495 | 2.527 | 27.7% |
+| 4,096 | Equality | 8.251 | 7.334 | 11.1% |
+| 4,096 | Range | 8.816 | 8.098 | 8.1% |
+| 65,536 | Descent | 7.122 | 4.742 | 33.4% |
+| 65,536 | Equality | 11.547 | 9.410 | 18.5% |
+| 65,536 | Range | 12.385 | 10.187 | 17.7% |
+
+All six paired run medians improved for each row. An initial version
+reread the first child after validation and showed a 1.7% large-tree
+delete slowdown. The final helper returns the first pointer with the
+separator count. Repeating all six pairs gave 47.16 vs 46.94 ms for
+large-tree deletion, with three pairs favoring each build. Large-tree
+insertion moved from 54.18 to 53.11 ms. The two M87 pairs checked 768
+durable publications after reopen. Changing-key update medians were
+202.21 vs 193.32 ms and stable-key medians 162.52 vs 153.31 ms.
+These controls do not establish a durable write speedup.
