@@ -2777,20 +2777,24 @@ fn delete_at(
     if page_type(&page)? == TYPE_INDEX_LEAF {
         #[cfg(test)]
         let _decode = super::profile::Timer::new(|p| &mut p.delete_decode);
-        let mut leaf = decode_leaf(&page)?;
+        let count = leaf_count(&page)?;
         #[cfg(test)]
         drop(_decode);
         #[cfg(test)]
         let _search = super::profile::Timer::new(|p| &mut p.delete_search);
 
-        let Some(index) = leaf.entries.iter().position(|item| *item == entry) else {
+        // Keep first-match semantics even for a damaged, unsorted leaf.
+        let bytes = page.as_slice();
+        let Some(index) = (0..count).position(|i| {
+            let offset = LEAF_BODY + i * ENTRY_LEN;
+            read_i64(bytes, offset) == entry.0 && read_u64(bytes, offset + 8) == entry.1
+        }) else {
             return Err(missing());
         };
-        leaf.entries.remove(index);
         #[cfg(test)]
         drop(_search);
 
-        if leaf.entries.is_empty() {
+        if count == 1 {
             if !is_root {
                 return Err(DbError::Internal(
                     "a non-root leaf became empty before it was merged".to_string(),
@@ -2800,12 +2804,16 @@ fn delete_at(
         }
         #[cfg(test)]
         let _write = super::profile::Timer::new(|p| &mut p.delete_write);
-        store.write_node(id, encode_leaf(id, &leaf)?)?;
+        let updated = leaf_without_entry(id, &page, count, index);
+        let minimum = (
+            read_i64(updated.as_slice(), LEAF_BODY),
+            read_u64(updated.as_slice(), LEAF_BODY + 8),
+        );
+        store.write_node(id, updated)?;
         #[cfg(test)]
         drop(_write);
 
-        let minimum = leaf.entries[0];
-        if !is_root && leaf.entries.len() < limits.leaf_min {
+        if !is_root && count - 1 < limits.leaf_min {
             return Ok(Removed::Underfull { minimum });
         }
         return Ok(Removed::Present { minimum });
@@ -3282,6 +3290,23 @@ fn encode_leaf(id: u32, leaf: &Leaf) -> Result<Page, DbError> {
     write_u32(bytes, OFF_NEXT, leaf.right);
     write_u32(bytes, LEAF_LEFT, leaf.left);
     Ok(page)
+}
+
+// The caller validated the count and found a matching slot. Copy only
+// live entries so the header and unused space match a fresh encode_leaf.
+fn leaf_without_entry(id: u32, page: &Page, count: usize, index: usize) -> Page {
+    debug_assert!(count > 1 && count <= LEAF_MAX && index < count);
+    let src = page.as_slice();
+    let mut result = blank(TYPE_INDEX_LEAF, id);
+    let dst = result.as_mut_slice();
+    let removed = LEAF_BODY + index * ENTRY_LEN;
+    let end = LEAF_BODY + count * ENTRY_LEN;
+    write_u16(dst, LEAF_COUNT, (count - 1) as u16);
+    dst[LEAF_BODY..removed].copy_from_slice(&src[LEAF_BODY..removed]);
+    dst[removed..end - ENTRY_LEN].copy_from_slice(&src[removed + ENTRY_LEN..end]);
+    write_u32(dst, OFF_NEXT, read_u32(src, OFF_NEXT));
+    write_u32(dst, LEAF_LEFT, read_u32(src, LEAF_LEFT));
+    result
 }
 
 fn leaf_count(page: &Page) -> Result<usize, DbError> {
@@ -5389,6 +5414,71 @@ mod tests {
         assert!(error.to_string().contains("internal write"), "{error}");
         let error = insert(&mut probe(true), root, 7, 6, small()).unwrap_err();
         assert!(error.to_string().contains("corrupt"), "{error}");
+    }
+
+    #[test]
+    fn single_delete_matches_reencoding_at_every_leaf_size_and_slot() {
+        for count in 2..=LEAF_MAX {
+            let mut leaf = Leaf {
+                left: 71,
+                right: 93,
+                entries: (0..count)
+                    .map(|i| {
+                        (
+                            if i < count / 2 { i64::MIN } else { i64::MAX },
+                            u64::MAX - count as u64 + i as u64,
+                        )
+                    })
+                    .collect(),
+            };
+            let mut input = encode_leaf(42, &leaf).unwrap();
+            input.as_mut_slice()[LEAF_BODY + count * ENTRY_LEN..LEAF_LEFT].fill(0xa5);
+            for index in 0..count {
+                let removed = leaf.entries.remove(index);
+                let expected = encode_leaf(42, &leaf).unwrap();
+                let actual = leaf_without_entry(42, &input, count, index);
+                assert_eq!(
+                    actual.as_slice(),
+                    expected.as_slice(),
+                    "count={count} index={index}"
+                );
+                leaf.entries.insert(index, removed);
+            }
+        }
+    }
+
+    #[test]
+    fn single_delete_keeps_first_match_and_rejects_invalid_headers() {
+        let mut store = Mem::new();
+        let leaf = Leaf {
+            left: 0,
+            right: 0,
+            entries: vec![(7, 3), (7, 1), (7, 3)],
+        };
+        let page = encode_leaf(1, &leaf).unwrap();
+        for (offset, value) in [
+            (LEAF_COUNT, 0),
+            (LEAF_COUNT, LEAF_MAX as u16 + 1),
+            (LEAF_COUNT + 2, 1),
+            (OFF_SLOTS, 1),
+        ] {
+            let mut bad = page.clone();
+            write_u16(bad.as_mut_slice(), offset, value);
+            store.pages.insert(1, bad.clone());
+            assert_eq!(
+                delete(&mut store, 1, 7, 3, production())
+                    .unwrap_err()
+                    .to_string(),
+                corrupt(1).to_string()
+            );
+            assert_eq!(store.pages[&1].as_slice(), bad.as_slice());
+        }
+        store.pages.insert(1, page);
+        assert_eq!(delete(&mut store, 1, 7, 3, production()).unwrap(), 1);
+        assert_eq!(
+            decode_leaf(&store.pages[&1]).unwrap().entries,
+            [(7, 1), (7, 3)]
+        );
     }
 
     #[test]

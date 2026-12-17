@@ -5965,3 +5965,57 @@ Wall rows use eight histories each with profiling off. Recorded rows
 pool 16 histories per mode in pairs 2 and 3. Recorded wall times were
 mixed despite lower sealing and encoding times. With profiling off both
 pairs improved in both modes. No speedup is assumed on other CPUs.
+
+## Milestone 92 — Copy surviving index leaf entries on single deletion
+
+On the terminal leaf, validate the same header and count as decode_leaf.
+Find the first matching key and row ID in physical order. Copy the live
+prefix and suffix to a fresh leaf, rebuilding the header and sibling
+links and leaving unused bytes zero. This avoids the temporary entry
+vector. Empty-root handling, underflow, parent work and repair are
+unchanged. Page and WAL formats and recovery are unchanged.
+
+Compare the entire output page with the old encoder for all 32,384
+combinations of occupancy 2 through 254 and removal slot. Inputs include
+extreme keys, duplicate keys, large row IDs, sibling links and nonzero
+unused bytes. Also check malformed headers leave the page untouched and
+an unsorted leaf with a repeated pair retains first-match behavior.
+
+### Release comparison
+
+Run on M91 (867a951) and M92 with syncs enabled. Alternate which build
+starts the first four pairs, M92 first in pair 1. Add two profiling-off
+pairs, M91 first then M92 first, to check run variation. Use recording
+only for pairs 2 and 3.
+
+```sh
+RUSTDB_PROFILE_ENABLED=0 cargo test --release --locked --lib profile_milestone87 profile_milestone83_tree -- --ignored --nocapture --test-threads=1
+RUSTDB_PROFILE_ENABLED=1 cargo test --release --locked --lib profile_milestone87 profile_milestone83_tree -- --ignored --nocapture --test-threads=1
+```
+
+M83 trees delete 75% of ascending row IDs with keys modulo seven.
+M87 histories use 2,048 rows per table and time eight updates. Reopen and
+validate all 12 publications per history. Across both builds 120 tree
+samples and 2,304 publications passed. Recorded frame counts, WAL lengths,
+seeks, batches, relocation counts and repair counts matched pairwise.
+
+| Profiling off, pooled median ms | M91 | M92 | Faster run medians |
+|---|---:|---:|---:|
+| Tree 4,096 | 2.736 | 2.241 | 4/4 |
+| Tree 65,536 | 52.669 | 46.042 | 4/4 |
+| Store changing keys | 204.865 | 194.897 | 4/4 |
+| Store stable keys | 154.129 | 150.881 | 2/4 |
+
+Each tree median pools 20 samples and each store median pools 32 histories.
+The large-tree loop took 12.6% less time. Run medians ranged from 51.89
+to 52.86 ms before and 45.54 to 46.17 ms after. Changing-key store gains
+varied from 0.10 to 17.80 ms per pair.
+
+With recording on, the large-tree decode interval fell from 8.44 to
+1.28 ms. It now covers header validation. Search reads encoded entries
+and the write interval includes copying survivors and reading the new
+minimum. Recorded changing-key deletion fell from 39.51 to 38.59 ms,
+while overall index maintenance rose from 68.38 to 69.49 ms. Recorded
+wall time rose in both changing (245.89 to 286.09 ms) and stable
+(179.61 to 214.09 ms) histories. Stable updates have no index mutations.
+The repeatable tree gain supports the change. Store results remain noisy.
