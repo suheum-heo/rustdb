@@ -5146,6 +5146,33 @@ fn assign_row(row: &[Value], assignments: &[BoundAssignment]) -> Result<Vec<Valu
         updated.extend_from_slice(&row[index + 1..]);
         return Ok(updated);
     }
+    // A bit per target lets us copy only retained cells, including when SET
+    // lists columns out of order. Keep the general path for wider rows.
+    if row.len() <= u64::BITS as usize && assignments.iter().all(|a| a.index < row.len()) {
+        let targets = assignments
+            .iter()
+            .fold(0u64, |mask, a| mask | (1 << a.index));
+        let mut updated: Vec<_> = row
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                if targets & (1 << i) == 0 {
+                    cell.clone()
+                } else {
+                    Value::Null
+                }
+            })
+            .collect();
+        for assignment in assignments {
+            updated[assignment.index] = expr::eval(&assignment.value, row)?;
+        }
+        // Binding guarantees distinct targets. As in the general path, all
+        // expression errors precede persistence checks.
+        for assignment in assignments {
+            updated[assignment.index].ensure_persistent()?;
+        }
+        return Ok(updated);
+    }
     let mut values = Vec::with_capacity(assignments.len());
     for assignment in assignments {
         values.push((assignment.index, expr::eval(&assignment.value, row)?));
@@ -7169,6 +7196,89 @@ mod tests {
         match db.execute(sql).unwrap().pop().unwrap() {
             StatementResult::Query(result) => result,
             other => panic!("expected a query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "release multi-column UPDATE timings"]
+    fn profile_milestone99() {
+        use std::{hint::black_box, time::Instant};
+        for (case, width, set) in [
+            ("integer", 8, "d=a,a=d"),
+            ("short", 8, "b=c,c=b"),
+            ("wide", 1024, "c=b,b=c"),
+            ("all", 8, "d=a,b=c,a=d,c=b"),
+        ] {
+            let mut db = Database::new();
+            db.execute("CREATE TABLE t (a INT,b TEXT,c TEXT,d INT);")
+                .unwrap();
+            let mut expected = vec![
+                Value::Integer(1),
+                Value::Text("x".repeat(width)),
+                Value::Text("y".repeat(width)),
+                Value::Integer(4),
+            ];
+            insert_rows(&mut db, "t", &vec![expected.clone(); 8192]);
+            let sql = format!("UPDATE t SET {set};");
+            let assignments: Vec<_> = set
+                .split(',')
+                .map(|pair| {
+                    let bytes = pair.as_bytes();
+                    BoundAssignment {
+                        index: usize::from(bytes[0] - b'a'),
+                        value: BoundExpr::Column(usize::from(bytes[2] - b'a')),
+                    }
+                })
+                .collect();
+            for round in 0..13 {
+                if matches!(case, "integer" | "all") {
+                    expected.swap(0, 3);
+                }
+                if case != "integer" {
+                    expected.swap(1, 2);
+                }
+                let rows = db.table("t").unwrap().rows();
+                let start = Instant::now();
+                let staged: Vec<_> = rows
+                    .iter()
+                    .map(|row| assign_row(row, black_box(&assignments)).unwrap())
+                    .collect();
+                let stage = start.elapsed().as_micros();
+                assert!(staged.iter().all(|r| r == &expected));
+                drop(staged);
+                let start = Instant::now();
+                let result = db.execute(&sql).unwrap();
+                let statement = start.elapsed().as_micros();
+                assert!(matches!(
+                    result.as_slice(),
+                    [StatementResult::Update { count: 8192 }]
+                ));
+                assert!(db.table("t").unwrap().rows().iter().all(|r| r == &expected));
+                if round > 0 {
+                    println!("m99 {case} {round} {stage} {statement}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn multi_assignment_swaps_original_cells_across_mask_boundary() {
+        for width in [3, 63, 64, 65, 129] {
+            let mut row = vec![Value::Text("keep".into()); width];
+            row[0] = Value::Null;
+            row[width - 1] = Value::Text("last".into());
+            let assignments = [
+                BoundAssignment {
+                    index: width - 1,
+                    value: BoundExpr::Column(0),
+                },
+                BoundAssignment {
+                    index: 0,
+                    value: BoundExpr::Column(width - 1),
+                },
+            ];
+            let mut expected = row.clone();
+            expected.swap(0, width - 1);
+            assert_eq!(assign_row(&row, &assignments).unwrap(), expected);
         }
     }
 

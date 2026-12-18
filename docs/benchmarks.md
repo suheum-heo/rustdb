@@ -6333,3 +6333,40 @@ statement. The two measurements cannot be added.
 All six pairs improved for each statement. These full-table measurements
 exclude disk synchronization. Selective indexed mutations and durable
 transactions may see smaller gains.
+
+## Milestone 99 — Multi-column UPDATE preparation
+
+For rows up to 64 columns, a target mask lets the executor clone only
+untouched cells and evaluate assignments directly into the output vector.
+Each expression reads the original row in SET order. Persistence checks
+follow all evaluations. Binding rejects duplicate targets. Single assignments
+keep the M98 path and wider rows retain the general multi-assignment path.
+The regression test swaps NULL and text at widths 3, 63, 64, 65 and 129.
+
+Run `cargo test --release --locked --lib profile_milestone99 -- --ignored --nocapture`
+on M99 and on a8deb52 with the same ignored test added. Each case swaps
+columns in 8,192 four-column rows. Integer swaps retain two 8-byte strings.
+Short and wide swap two strings of 8 and 1,024 bytes respectively. All swaps
+both pairs in mixed target order with 8-byte strings. The harness verifies
+all staged and installed rows and the affected count outside the timers.
+
+Times in microseconds are medians of six process medians, each with one
+warmup and 12 measured rounds. Baseline ran first in odd pairs and M99 first
+in even pairs. Stage times separate row construction before each full
+in-memory SQL statement. The timings are independent and should not be added.
+
+| Case | Measurement | Baseline | M99 | Reduction | Faster pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| integer | stage | 451 | 314.75 | 30.2% | 6/6 |
+| integer | statement | 1416.75 | 1290.5 | 8.9% | 6/6 |
+| short | stage | 710 | 298 | 58.0% | 6/6 |
+| short | statement | 1650 | 1254.75 | 24.0% | 6/6 |
+| wide | stage | 1394.25 | 749 | 46.3% | 6/6 |
+| wide | statement | 3382.25 | 2770.75 | 18.1% | 6/6 |
+| all | stage | 769.25 | 336 | 56.3% | 6/6 |
+| all | statement | 1714 | 1286 | 25.0% | 6/6 |
+
+All paired statement medians improved. These measurements cover full-table
+updates in memory. They do not estimate durable commit latency, indexed
+point updates or performance near the mask width limit. No storage, WAL
+or recovery code changed.
