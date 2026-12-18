@@ -707,12 +707,16 @@ pub(crate) fn fresh_nonce() -> u64 {
 }
 
 fn write_log(path: &Path, bytes: &[u8]) -> Result<File, DbError> {
+    #[cfg(test)]
+    let create = profile::Timer::new(|p| &mut p.wal_create);
     let mut file = File::create(path).map_err(|error| {
         DbError::Storage(format!(
             "failed to write database file '{}': {error}",
             path.display()
         ))
     })?;
+    #[cfg(test)]
+    drop(create);
     file.write_all(bytes).map_err(|error| {
         DbError::Storage(format!(
             "failed to write database file '{}': {error}",

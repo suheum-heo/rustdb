@@ -151,6 +151,17 @@ pub(crate) struct Profile {
     pub db_write: Duration,
     pub db_sync: Duration,
     pub wal_clear: Duration,
+    #[cfg(test)]
+    pub checkpoint_total: Duration,
+    #[cfg(test)]
+    pub wal_create: Duration,
+    #[cfg(test)]
+    pub wal_reopen: Duration,
+    #[cfg(test)]
+    pub wal_truncate: Duration,
+    #[cfg(test)]
+    pub wal_clear_sync: Duration,
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub frames: u32,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -391,6 +402,12 @@ relocate_indexes: Duration::ZERO,
         db_write: Duration::ZERO,
         db_sync: Duration::ZERO,
         wal_clear: Duration::ZERO,
+        checkpoint_total: Duration::ZERO,
+        wal_create: Duration::ZERO,
+        wal_reopen: Duration::ZERO,
+        wal_truncate: Duration::ZERO,
+        wal_clear_sync: Duration::ZERO,
+
         frames: 0,
         row_compares: 0,
         heap_pages: 0,
