@@ -5130,6 +5130,22 @@ fn bind_assignments(
 
 /// Evaluate every right-hand side against `row`, then write them.
 fn assign_row(row: &[Value], assignments: &[BoundAssignment]) -> Result<Vec<Value>, DbError> {
+    // A single assignment needs no staging buffer. Clone only retained cells.
+    if let [assignment] = assignments {
+        let value = expr::eval(&assignment.value, row)?;
+        let index = assignment.index;
+        if index >= row.len() {
+            return Err(DbError::Internal(format!(
+                "assignment index {index} is outside the row"
+            )));
+        }
+        value.ensure_persistent()?;
+        let mut updated = Vec::with_capacity(row.len());
+        updated.extend_from_slice(&row[..index]);
+        updated.push(value);
+        updated.extend_from_slice(&row[index + 1..]);
+        return Ok(updated);
+    }
     let mut values = Vec::with_capacity(assignments.len());
     for assignment in assignments {
         values.push((assignment.index, expr::eval(&assignment.value, row)?));
@@ -7081,6 +7097,60 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    #[ignore = "release UPDATE preparation and statement timings"]
+    fn profile_milestone98() {
+        use std::{hint::black_box, time::Instant};
+        for (case, width, index) in [("integer", 8, 0), ("short", 8, 1), ("wide", 1024, 1)] {
+            let mut db = Database::new();
+            db.execute("CREATE TABLE t (n INT, label TEXT, keep INT);")
+                .unwrap();
+            let initial = vec![
+                Value::Integer(0),
+                Value::Text("a".repeat(width)),
+                Value::Integer(7),
+            ];
+            insert_rows(&mut db, "t", &vec![initial.clone(); 8192]);
+            let mut expected = initial;
+            for round in 0..13 {
+                let bit = 1 - round % 2;
+                let (column, value) = if index == 0 {
+                    ("n", Value::Integer(bit))
+                } else {
+                    (
+                        "label",
+                        Value::Text(if bit == 1 { "b" } else { "a" }.repeat(width)),
+                    )
+                };
+                let sql = format!("UPDATE t SET {column} = {};", sql_literal(&value));
+                expected[index] = value.clone();
+                let assignments = [BoundAssignment {
+                    index,
+                    value: BoundExpr::Literal(value),
+                }];
+                let rows = db.table("t").unwrap().rows();
+                let start = Instant::now();
+                let staged: Vec<_> = rows
+                    .iter()
+                    .map(|row| assign_row(row, black_box(&assignments)).unwrap())
+                    .collect();
+                let stage = start.elapsed().as_micros();
+                assert!(staged.iter().all(|r| r == &expected));
+                drop(staged);
+                let start = Instant::now();
+                let result = db.execute(&sql).unwrap();
+                let statement = start.elapsed().as_micros();
+                assert!(matches!(
+                    result.as_slice(),
+                    [StatementResult::Update { count: 8192 }]
+                ));
+                assert!(db.table("t").unwrap().rows().iter().all(|r| r == &expected));
+                if round > 0 {
+                    println!("m98 {case} {round} {stage} {statement}");
+                }
+            }
+        }
+    }
     fn setup() -> Database {
         let mut db = Database::new();
         db.execute("CREATE TABLE nums (n INT, label TEXT, active BOOLEAN);")
@@ -7100,6 +7170,34 @@ mod tests {
             StatementResult::Query(result) => result,
             other => panic!("expected a query, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn single_assignment_reads_original_row_and_preserves_neighbors() {
+        let row = vec![
+            Value::Text("old".into()),
+            Value::Null,
+            Value::Text("other".into()),
+        ];
+        for index in 0..row.len() {
+            for source in 0..row.len() {
+                let mut expected = row.clone();
+                expected[index] = row[source].clone();
+                let assignment = BoundAssignment {
+                    index,
+                    value: BoundExpr::Column(source),
+                };
+                assert_eq!(assign_row(&row, &[assignment]).unwrap(), expected);
+            }
+        }
+        let invalid = BoundAssignment {
+            index: row.len(),
+            value: BoundExpr::Column(0),
+        };
+        assert!(matches!(
+            assign_row(&row, &[invalid]),
+            Err(DbError::Internal(_))
+        ));
     }
 
     #[test]

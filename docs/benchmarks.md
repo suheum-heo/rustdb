@@ -6299,3 +6299,37 @@ injects AfterDbSync and BeforeLogClear separately with profiling enabled.
 Both leave the full log length on disk, skip the clear stages and
 recover the committed row with commit ID 1 across two reopens. These
 are injected failures, not physical power-loss tests.
+
+## Milestone 98 — Single-column UPDATE preparation
+
+For each matched row, the executor previously allocated a vector of evaluated
+assignments and cloned every cell before replacing the target. For one assignment
+it now evaluates against the original row, checks the target and persistence,
+then copies the prefix and suffix around the new value. Multiple assignments
+still use the original staging logic. Undo, index maintenance, page encoding,
+WAL and recovery are unchanged.
+
+Run `cargo test --release --locked --lib profile_milestone98 -- --ignored --nocapture`
+on this change and on 3f60f1e with the same ignored test added.
+Each process updates 8,192 in-memory rows per case, alternating literal values
+after one warmup. Integer updates retain an 8-byte string. Short and wide
+updates replace 8-byte and 1,024-byte strings respectively. The harness checks
+the affected count and every resulting row outside the timers.
+
+Times are microseconds, taking the median of six process medians with 12
+samples each. Baseline ran first in odd pairs and candidate first in even pairs.
+Stage measures row construction separately before executing the full SQL
+statement. The two measurements cannot be added.
+
+| Case | Measurement | Baseline | M98 | Reduction | Faster pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| integer | stage | 346.25 | 192 | 44.5% | 6/6 |
+| integer | statement | 1097.25 | 909.25 | 17.1% | 6/6 |
+| short | stage | 481.25 | 200.75 | 58.3% | 6/6 |
+| short | statement | 1206.25 | 915 | 24.1% | 6/6 |
+| wide | stage | 790.25 | 382.25 | 51.6% | 6/6 |
+| wide | statement | 2106 | 1590.5 | 24.5% | 6/6 |
+
+All six pairs improved for each statement. These full-table measurements
+exclude disk synchronization. Selective indexed mutations and durable
+transactions may see smaller gains.
