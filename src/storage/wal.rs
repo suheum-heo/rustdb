@@ -420,6 +420,8 @@ pub(crate) fn write_page_at_cursor(file: &mut File, page: &Page) -> Result<(), D
 }
 
 pub(crate) fn truncate_log(wal_path: &Path) -> Result<(), DbError> {
+    #[cfg(test)]
+    let reopen = super::profile::Timer::new(|p| &mut p.wal_reopen);
     let file = File::options()
         .write(true)
         .open(wal_path)
@@ -429,12 +431,20 @@ pub(crate) fn truncate_log(wal_path: &Path) -> Result<(), DbError> {
                 wal_path.display()
             ))
         })?;
+    #[cfg(test)]
+    drop(reopen);
+    #[cfg(test)]
+    let truncate = super::profile::Timer::new(|p| &mut p.wal_truncate);
     file.set_len(0).map_err(|error| {
         DbError::Storage(format!(
             "failed to clear redo log '{}': {error}",
             wal_path.display()
         ))
     })?;
+    #[cfg(test)]
+    drop(truncate);
+    #[cfg(test)]
+    let _sync = super::profile::Timer::new(|p| &mut p.wal_clear_sync);
     file.sync_all().map_err(|error| {
         DbError::Storage(format!(
             "failed to clear redo log '{}': {error}",

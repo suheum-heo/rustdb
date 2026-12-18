@@ -490,6 +490,8 @@ impl Store {
         // M96 excludes per-row instrumentation while timing durable I/O.
         #[cfg(test)]
         let checkpoint_profile = self.profile_checkpoint.then(profile::enable);
+        #[cfg(test)]
+        let checkpoint_timer = profile::Timer::new(|p| &mut p.checkpoint_total);
         let result = self.pager.checkpoint(
             prepared.pages,
             prepared.page_count,
@@ -497,6 +499,8 @@ impl Store {
             base_commit,
             self.inject.take(),
         );
+        #[cfg(test)]
+        drop(checkpoint_timer);
         #[cfg(test)]
         drop(checkpoint_profile);
         match result {
@@ -1962,7 +1966,18 @@ mod tests {
                             + p.db_write
                             + p.db_sync
                             + p.wal_clear;
-                        assert!(checkpoint.as_nanos() <= wall);
+                        assert!(checkpoint <= p.checkpoint_total);
+                        assert!(p.checkpoint_total.as_nanos() <= wall);
+                        assert!(p.wal_create <= p.wal_write);
+                        assert!(p.wal_reopen + p.wal_truncate + p.wal_clear_sync <= p.wal_clear);
+                        println!(
+                            "m97 rows={count} sample={sample_number} cycle={cycle} stable={stable} total={} create={} reopen={} truncate={} clear_sync={}",
+                            p.checkpoint_total.as_nanos(),
+                            p.wal_create.as_nanos(),
+                            p.wal_reopen.as_nanos(),
+                            p.wal_truncate.as_nanos(),
+                            p.wal_clear_sync.as_nanos()
+                        );
                     }
                     if mode == CycleProfile::Off {
                         assert_eq!(p, Default::default());
@@ -1979,6 +1994,52 @@ mod tests {
         }
         if detailed && recording {
             assert!(saw_relocation);
+        }
+    }
+
+    #[test]
+    fn checkpoint_profile_preserves_recovery_before_log_clear() {
+        for failure in [Inject::AfterDbSync, Inject::BeforeLogClear] {
+            let file = TempPath::new();
+            let (mut store, _) = Store::open(file.path()).unwrap();
+            store.profile_checkpoint = true;
+            store.set_inject(failure);
+            let expected = image("users", vec![(1, sample(1, "Ada"))], 2);
+            let error = store.publish(std::slice::from_ref(&expected)).unwrap_err();
+            assert!(matches!(error, StepError::AfterCommit(_)));
+            let p = profile::take();
+            assert!(p.wal_bytes > 0);
+            assert_eq!(
+                p.wal_clear + p.wal_reopen + p.wal_truncate + p.wal_clear_sync,
+                std::time::Duration::ZERO
+            );
+            let log = wal::path_for(file.path());
+            assert_eq!(fs::metadata(&log).unwrap().len(), p.wal_bytes);
+            drop(store);
+            for _ in 0..2 {
+                let (_store, loaded) = Store::open(file.path()).unwrap();
+                assert_eq!(loaded[0].rows, expected.rows);
+                assert_eq!(read_meta(file.path()).commit_id, 1);
+                assert_eq!(fs::metadata(&log).unwrap().len(), 0);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "durable checkpoint phases at three indexed history sizes"]
+    fn profile_milestone97() {
+        let pass = std::env::var("RUSTDB_SAMPLE").map_or(0, |s| s.parse::<usize>().unwrap());
+        let mut sizes = [48, 512, 2048];
+        if pass % 2 == 1 {
+            sizes.reverse();
+        }
+        for count in sizes {
+            indexed_cycles(
+                count,
+                pass * 4..pass * 4 + 4,
+                CycleProfile::Checkpoint,
+                true,
+            );
         }
     }
 

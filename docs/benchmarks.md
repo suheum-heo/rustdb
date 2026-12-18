@@ -6245,3 +6245,57 @@ effects or establish tail latency on other storage devices.
 The ordinary regression test exercises the checkpoint-only mode with
 48 rows per table. It requires nonempty measured logs, zero apply and
 index timers, and disjoint checkpoint stages within publication time.
+
+## Milestone 97 — Separate checkpoint overhead from durable sync time
+
+Keep the existing checkpoint protocol. Reopening the WAL consumed less
+than 0.7% of median checkpoint time in every workload. Reusing the file
+handle would address only that small interval. The three syncs dominate,
+and skipping or deferring them would change durability guarantees.
+
+### Method
+
+Use M96 checkpoint-only profiling with all syncs enabled. Measure the
+entire pager checkpoint call, including cleanup. Split creation of the
+WAL from the rest of its write interval. Split WAL clear into reopening,
+truncating and syncing the empty file. All new timers are test-only.
+The outer publication clock includes the editor and snapshot install.
+The checkpoint clock excludes both. No page or WAL layout changes.
+
+```sh
+for pass in 0 1 2 3
+do
+    RUSTDB_SAMPLE=$pass cargo test --release --locked --lib profile_milestone97 -- --ignored --nocapture --test-threads=1
+done
+```
+
+Each pass runs four paired histories per size, alternating key order.
+Odd passes reverse size order. Each history checks the reopened model,
+indexes and page ownership after 12 publications. All 1,152 passed.
+Sum only the eight update phases for each history. Report medians over
+16 histories per size and key mode. Compute shares within each history
+before taking medians. Columns are independently aggregated.
+
+| Rows per table | Keys | Publish ms | Checkpoint ms | Three syncs ms | Sync share |
+|---:|---|---:|---:|---:|---:|
+| 48 | Changing | 96.18 | 93.24 | 87.87 | 94.2% |
+| 48 | Stable | 98.03 | 95.71 | 90.19 | 93.6% |
+| 512 | Changing | 126.54 | 96.75 | 89.53 | 92.2% |
+| 512 | Stable | 111.97 | 100.22 | 92.44 | 91.2% |
+| 2,048 | Changing | 190.99 | 121.15 | 101.99 | 83.9% |
+| 2,048 | Stable | 150.66 | 117.26 | 99.20 | 84.5% |
+
+At 2,048 rows with changing keys the log sync took 35.92 ms, database
+sync 34.61 ms and cleared-log sync 29.92 ms. The last interval sits
+inside 32.92 ms of WAL clearing, including 0.35 ms to reopen the log
+and 2.58 ms to truncate it. WAL encoding took 3.37 ms, WAL writing
+4.85 ms including 0.36 ms for creation, and database writes 7.13 ms.
+The median time outside the six top-level checkpoint stages was 0.89 ms.
+It includes cleanup and measurement overhead. Timing depends on storage
+and system load. These measurements establish no production speedup.
+
+The ordinary suite checks nested interval bounds. A regression test
+injects AfterDbSync and BeforeLogClear separately with profiling enabled.
+Both leave the full log length on disk, skip the clear stages and
+recover the committed row with commit ID 1 across two reopens. These
+are injected failures, not physical power-loss tests.
