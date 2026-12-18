@@ -6310,7 +6310,7 @@ still use the original staging logic. Undo, index maintenance, page encoding,
 WAL and recovery are unchanged.
 
 Run `cargo test --release --locked --lib profile_milestone98 -- --ignored --nocapture`
-on this change and on 3f60f1e with the same ignored test added.
+on this change and on 0379123 with the same ignored test added.
 Each process updates 8,192 in-memory rows per case, alternating literal values
 after one warmup. Integer updates retain an 8-byte string. Short and wide
 updates replace 8-byte and 1,024-byte strings respectively. The harness checks
