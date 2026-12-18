@@ -6370,3 +6370,80 @@ All paired statement medians improved. These measurements cover full-table
 updates in memory. They do not estimate durable commit latency, indexed
 point updates or performance near the mask width limit. No storage, WAL
 or recovery code changed.
+
+## Milestone 100 — Read and durable write survey after M99
+
+Run on Apple M5 with Rust 1.100.0, based on f6289b6. Use
+`cargo test --release --locked --lib profile_milestone100 -- --ignored --nocapture --test-threads=1`
+with RUSTDB_SUSPEND_SYNC unset. The M54 and M60 log prefixes identify the
+reused measurement helpers. The survey covers 15 reads and 14 writes at
+three sizes. Each write is a single durable statement. The 32-row insert
+is one statement. There is no multi-statement transaction in this test.
+
+Each cell reports the median of five recorder-off statement times in ms.
+Five additional recorder-on copies supply diagnostic phases and WAL frames.
+Open, warmup, setup, and verification are outside the timer. Reads warm up
+with the query and writes with COUNT. Independent models check results.
+Writes are reopened and checked for row contents, IDs, next ID, retained
+index postings, checksums and an empty WAL. Reads must leave bytes unchanged.
+
+The one, ten, half, alternating and all cases delete rows. Each no-bucket
+control drops the secondary bucket index before warmup and retains the ID
+index. The timing difference includes physical layout and sync variation.
+Dropping an index is a diagnostic control only.
+
+| Workload | 1k ms | 10k ms | 100k ms | 100k WAL frames |
+| --- | ---: | ---: | ---: | ---: |
+| select-index | 0.0205 | 0.0079 | 0.0079 | 0 |
+| select-range | 0.0152 | 0.0093 | 0.0105 | 0 |
+| select-scan | 0.0312 | 0.1648 | 1.7646 | 0 |
+| count | 0.0104 | 0.0464 | 0.4273 | 0 |
+| group | 0.0387 | 0.2886 | 2.8748 | 0 |
+| join | 0.0472 | 0.3674 | 3.8334 | 0 |
+| sort-limit | 0.0090 | 0.0443 | 0.5603 | 0 |
+| update-index | 13.5562 | 12.9510 | 13.4693 | 3 |
+| update-scan | 14.0634 | 18.3769 | 43.3500 | 1538 |
+| insert-one | 14.2102 | 13.6260 | 15.0663 | 5 |
+| insert-batch | 12.3881 | 13.5782 | 15.6215 | 6 |
+| one | 12.0561 | 14.1820 | 17.7087 | 9 |
+| ten | 13.6630 | 14.4173 | 25.2775 | 499 |
+| ten-no-bucket | 13.8725 | 14.8244 | 21.4213 | 20 |
+| half | 12.6140 | 15.4886 | 55.3954 | 1732 |
+| alternating | 13.3495 | 17.9036 | 62.7458 | 2814 |
+| all | 12.8560 | 18.9689 | 65.4518 | 2968 |
+| one-no-bucket | 10.9364 | 12.8780 | 15.5248 | 9 |
+| half-no-bucket | 13.8389 | 16.0316 | 47.3760 | 1178 |
+| alternating-no-bucket | 13.0424 | 17.2620 | 56.0669 | 2336 |
+| all-no-bucket | 13.9883 | 17.1848 | 55.8507 | 2336 |
+| text-count | 0.0405 | 0.1112 | 1.2019 | 0 |
+| text-sort | 0.0749 | 0.0742 | 0.7605 | 0 |
+| text-group | 0.1429 | 0.9481 | 10.1319 | 0 |
+| distinct-bucket | 0.0415 | 0.3118 | 3.0652 | 0 |
+| join-count | 0.0408 | 0.5571 | 3.1608 | 0 |
+| join-group | 0.0658 | 0.5508 | 5.3534 | 0 |
+| null-count | 0.0110 | 0.0560 | 0.6261 | 0 |
+| group-having | 0.0399 | 0.2999 | 2.9281 | 0 |
+
+### Priorities at 100k rows
+
+1. Profile bulk index deletion next. Delete-all was the slowest statement
+   (65.45 ms, range 65.08–67.35). Its recorded index median was 24.03 ms
+   with both indexes and 13.89 ms with only ID. Half and alternating deletes
+   showed 15.35 and 15.89 ms of index work. Separate presence checks,
+   leaf decoding, span rebuilding and page reclamation before changing code.
+   Keep validation and recovery guarantees intact. The ten-row contrast
+   (499 vs 20 frames) reproduces the first-delete effect seen in M55.
+   It provides no evidence of a sustained gain from the rejected strategy.
+2. Scanned updates took 43.35 ms for 50,000 matched rows. Recording raised
+   the median to 58.52 ms. The recorded 30.98 ms apply phase merits more
+   study, but profiler overhead makes direct savings estimates unreliable.
+3. Text grouping was the slowest read (10.13 ms, 90,911 result rows).
+   Recording increased this to 33.95 ms. Use uninstrumented comparisons
+   when testing changes. Indexed point reads took about 8 microseconds.
+4. A single insert took 15.07 ms and a 32-row statement took 15.62 ms.
+   Both pay for WAL sync, database sync and WAL clearing. These results
+   support batching when statement semantics allow it.
+
+Phase medians come from separate instrumented runs, with nested timers.
+They cannot be summed or subtracted from recorder-off timings. This survey
+ranks costs for these fixtures without assuming a production workload mix.

@@ -26096,6 +26096,10 @@ mod tests {
     }
 
     fn milestone54_survey(rows: i64, samples: usize) {
+        survey_workloads(rows, samples, &MILESTONE54_KINDS);
+    }
+
+    fn survey_workloads(rows: i64, samples: usize, kinds: &[&str]) {
         let _phases = crate::storage::enable_phases();
         crate::storage::set_phases_enabled(false);
         let (_dir, base) = seed_delete_db("m54-base", rows, 0x3100);
@@ -26107,10 +26111,12 @@ mod tests {
             "milestone54 fixture rows={rows} file_bytes={} seed=0x3100 user_indexes=2 label_rows=4 label_indexes=1 durable=true",
             base_bytes.len()
         );
-        for kind in MILESTONE54_KINDS {
-            let sql = milestone54_sql(kind, rows);
+        for &kind in kinds {
+            let workload = kind.strip_suffix("-no-bucket").unwrap_or(kind);
+            let omit_bucket = workload != kind;
+            let sql = milestone54_sql(workload, rows);
             let read = milestone54_is_read(kind);
-            let (expected, expected_query, affected) = milestone54_model(kind, rows);
+            let (expected, expected_query, affected) = milestone54_model(workload, rows);
             let expected_ids: Vec<u64> = expected
                 .iter()
                 .map(|r| {
@@ -26135,7 +26141,7 @@ mod tests {
                     crate::storage::set_phases_enabled(false);
                     let (_dir, path, mut db) =
                         open_copy(&base, &format!("m54-{kind}-{rows}-{n}-{enabled}"));
-                    if kind == "ten-no-bucket" {
+                    if omit_bucket {
                         db.execute("DROP INDEX idx_users_bucket;").unwrap();
                     }
                     db.execute(if read {
@@ -26209,7 +26215,7 @@ mod tests {
                             index_postings(&mut reopened, "idx_users_id"),
                             reference_postings(&expected, &expected_ids, 0)
                         );
-                        if kind != "ten-no-bucket" {
+                        if !omit_bucket {
                             assert_eq!(
                                 index_postings(&mut reopened, "idx_users_bucket"),
                                 reference_postings(&expected, &expected_ids, 3)
@@ -26286,6 +26292,30 @@ mod tests {
                 on_walls.iter().min().unwrap(),
                 on_walls.iter().max().unwrap()
             );
+        }
+    }
+
+    const M100_CONTROLS: [&str; 4] = [
+        "one-no-bucket",
+        "half-no-bucket",
+        "alternating-no-bucket",
+        "all-no-bucket",
+    ];
+
+    #[test]
+    fn milestone100_delete_controls_match_model_on_reopen() {
+        survey_workloads(24, 1, &M100_CONTROLS);
+    }
+
+    #[test]
+    #[ignore = "release read and durable write survey with secondary index controls"]
+    fn profile_milestone100() {
+        assert_ne!(std::env::var("RUSTDB_SUSPEND_SYNC").as_deref(), Ok("1"));
+        let mut kinds = MILESTONE54_KINDS.to_vec();
+        kinds.extend(M100_CONTROLS);
+        for rows in [1_000, 10_000, 100_000] {
+            survey_workloads(rows, 5, &kinds);
+            milestone60_reads(rows, 5);
         }
     }
 
