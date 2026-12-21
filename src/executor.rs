@@ -26254,6 +26254,11 @@ mod tests {
                             p.frames
                         );
                         println!(
+                            "bulk_delete kind={kind} rows={rows} n={n} survivors_ns={} validation_ns={}",
+                            p.bulk_survivors.as_nanos(),
+                            p.tree_validate.as_nanos()
+                        );
+                        println!(
                             "milestone54 storage kind={kind} rows={rows} n={n} heap_pages={} index_pages={} other_pages={} bulk_spans={} leaf_merges={} internal_merges={} ancestor_writes={} freed={} leaf_decodes={}",
                             p.heap_pages,
                             p.index_pages,
@@ -26293,6 +26298,17 @@ mod tests {
                 on_walls.iter().max().unwrap()
             );
         }
+    }
+
+    #[test]
+    #[ignore = "release bulk index delete survey"]
+    fn profile_milestone101() {
+        assert_ne!(std::env::var("RUSTDB_SUSPEND_SYNC").as_deref(), Ok("1"));
+        survey_workloads(
+            100_000,
+            3,
+            &["half", "alternating", "all", "all-no-bucket", "ten"],
+        );
     }
 
     const M100_CONTROLS: [&str; 4] = [

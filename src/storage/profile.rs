@@ -46,6 +46,8 @@ pub(crate) struct Profile {
     /// Whole-tree validation, nested inside index editing or presence building.
     #[cfg(test)]
     pub tree_validate: Duration,
+    #[cfg(test)]
+    pub bulk_survivors: Duration,
     /// In-memory ID and row-shape audit; nested inside preparation.
     #[cfg(test)]
     pub table_audit: Duration,
@@ -346,6 +348,7 @@ thread_local! {
         heap_edit: Duration::ZERO,
         index_edit: Duration::ZERO,
         tree_validate: Duration::ZERO,
+        bulk_survivors: Duration::ZERO,
         table_audit: Duration::ZERO,
         table_fits: Duration::ZERO,
         select_collect: Duration::ZERO,

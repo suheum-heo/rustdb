@@ -6447,3 +6447,53 @@ Dropping an index is a diagnostic control only.
 Phase medians come from separate instrumented runs, with nested timers.
 They cannot be summed or subtracted from recorder-off timings. This survey
 ranks costs for these fixtures without assuming a production workload mix.
+
+## Milestone 101 — Filter ordered B-tree postings in one pass
+
+Bulk deletion previously built a hash set of hits for every leaf span.
+Strictly ordered (key, row ID) targets now use a cursor, reading descending requests backward. A
+smaller entry cannot be a pending target, equality consumes exactly one
+posting, and passing a pending target restarts the original set algorithm.
+This last case preserves behavior even on a damaged span with misplaced
+duplicates. Missing hits at end retain the same first-page corruption error.
+Duplicate and unordered requests still use the set. No tree validation,
+page packing, WAL or recovery rules changed.
+
+The differential test compares output and errors with the set implementation
+for every subset of five postings in both request orders across four layouts,
+including missing, reversed and duplicate entries.
+
+Run `cargo test --release --locked --lib profile_milestone101 -- --ignored --nocapture`
+with RUSTDB_SUSPEND_SYNC unset. Compare e48980b with just the test harness
+and timer added against M101. Four paired processes per version alternate
+which version runs first. Each workload has three samples per process per
+recording mode on fresh 100,000-row copies. Statement medians use recording
+off. The other medians use separate recorded copies. Survivor filtering and
+tree validation are nested in index work. All times are milliseconds,
+baseline → M101. The all-no-bucket control retains only the ID index.
+
+| Delete | Survivor filtering | Index work | Durable statement | Validation | WAL frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| half | 4.337 → 1.475 | 16.561 → 13.122 | 62.668 → 57.958 | 1.978 → 1.817 | 1732 |
+| alternating | 3.661 → 1.373 | 17.320 → 14.106 | 64.074 → 60.413 | 2.165 → 1.923 | 2814 |
+| all | 5.286 → 2.342 | 26.416 → 22.084 | 70.571 → 66.674 | 1.854 → 1.643 | 2968 |
+| all-no-bucket | 2.946 → 0.095 | 15.733 → 11.732 | 58.062 → 57.338 | 0.748 → 0.635 | 2336 |
+| ten | 0.447 → 0.414 | 4.076 → 3.859 | 24.474 → 24.093 | 2.269 → 2.151 | 499 |
+
+An ascending-only prototype missed the descending ID requests produced by
+deleted_positions. Its delete-all survivor median was 5.143 ms versus 5.101 ms
+for the baseline. With both directions supported, the filtering median fell
+in each of four process pairs for each large delete. The ID-only control
+isolates the ordered case. The bucket postings can still require hashing.
+
+Durable statement medians fell 7.5% for half, 5.7% for alternating and
+5.5% for all. Alternating won four pairs, half and all three each. In one
+half-delete pair the candidate median was 78.82 ms slower. All observations
+are included. Differences in validation times despite unchanged validation
+code also indicate noise. The clearest result is the reduction in filtering
+work. No reliable small-delete improvement is claimed.
+
+Recorded frame counts, WAL lengths, page counts, merge counts and leaf
+decodes matched across versions. Each run checks the model, reopened row IDs,
+index postings, checksums and empty WAL. These checks do not compare raw
+WAL bytes across binaries.

@@ -1972,6 +1972,44 @@ fn span_covers_tree(span: &[Loaded]) -> bool {
 }
 
 fn survivor_entries(span: &[Loaded], hits: &[Hit]) -> Result<Vec<Entry>, DbError> {
+    #[cfg(test)]
+    let _timer = super::profile::Timer::new(|p| &mut p.bulk_survivors);
+    // Strict ordering proves each requested posting occurs at most once in
+    // hits. Consume its first occurrence, just as HashSet::remove would.
+    // Passing a pending hit may signal an unordered span. Restart with
+    // the original membership check to preserve error precedence.
+    if hits.windows(2).all(|pair| pair[0].entry < pair[1].entry) {
+        return ordered_survivors(span, hits, hits.iter());
+    }
+    if hits.windows(2).all(|pair| pair[0].entry > pair[1].entry) {
+        return ordered_survivors(span, hits, hits.iter().rev());
+    }
+    hashed_survivors(span, hits)
+}
+
+fn ordered_survivors<'a>(
+    span: &[Loaded],
+    hits: &[Hit],
+    mut ordered: impl Iterator<Item = &'a Hit>,
+) -> Result<Vec<Entry>, DbError> {
+    let mut pending = ordered.next();
+    let mut out = Vec::new();
+    for leaf in span {
+        for &entry in &leaf.entries {
+            match pending {
+                Some(hit) if entry > hit.entry => return hashed_survivors(span, hits),
+                Some(hit) if entry == hit.entry => pending = ordered.next(),
+                _ => out.push(entry),
+            }
+        }
+    }
+    if pending.is_some() {
+        return Err(corrupt(span.first().map(|leaf| leaf.id).unwrap_or(0)));
+    }
+    Ok(out)
+}
+
+fn hashed_survivors(span: &[Loaded], hits: &[Hit]) -> Result<Vec<Entry>, DbError> {
     let mut need: HashSet<Entry> = hits.iter().map(|hit| hit.entry).collect();
     let mut out = Vec::new();
     for leaf in span {
@@ -4580,6 +4618,46 @@ mod tests {
             stayed.is_some(),
             "a leaf should sit on the minimum after removing its spare postings"
         );
+    }
+
+    #[test]
+    fn ordered_survivors_match_set_removal() {
+        let entries = [(i64::MIN, 1), (-1, 2), (-1, 3), (0, 4), (i64::MAX, 5)];
+        for layout in [
+            entries.to_vec(),
+            entries.into_iter().rev().collect(),
+            vec![entries[1], entries[1], entries[2]],
+            vec![entries[2], entries[1], entries[0], entries[2]],
+        ] {
+            let span: Vec<_> = layout
+                .chunks(2)
+                .enumerate()
+                .map(|(i, chunk)| Loaded {
+                    id: i as u32 + 1,
+                    left: i as u32,
+                    right: 0,
+                    entries: chunk.to_vec(),
+                })
+                .collect();
+            for mask in 0..(1 << entries.len()) {
+                let mut hits: Vec<_> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, entry)| Hit {
+                        entry: *entry,
+                        leaf: 1,
+                    })
+                    .collect();
+                for _ in 0..2 {
+                    assert_eq!(
+                        survivor_entries(&span, &hits).map_err(|e| e.to_string()),
+                        hashed_survivors(&span, &hits).map_err(|e| e.to_string())
+                    );
+                    hits.reverse();
+                }
+            }
+        }
     }
 
     #[test]
