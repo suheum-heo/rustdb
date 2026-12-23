@@ -1043,13 +1043,20 @@ struct LeafPlace {
     path: Vec<(u32, usize)>,
 }
 
+struct PostingLocation {
+    leaf: u32,
+    // Used only during the initial membership pass. Later lookups must
+    // still see every location, including the verified prefix.
+    requested: bool,
+}
+
 /// Statement-local snapshot of one index. `live` is false after a rebuild
 /// frees or reallocates pages. Leaf ids in `leaves` are then unusable.
 struct PresencePlan {
     // Only set if the early pass found every requested pair exactly once.
     // The live plan is used only with suffixes of that same request.
     verified_unique: bool,
-    leaves: HashMap<Entry, u32>,
+    leaves: HashMap<Entry, PostingLocation>,
     paths: HashMap<u32, Vec<(u32, usize)>>,
     live: bool,
 }
@@ -1059,7 +1066,7 @@ impl PresencePlan {
         if !self.live {
             return None;
         }
-        let leaf = *self.leaves.get(&entry)?;
+        let leaf = self.leaves.get(&entry)?.leaf;
         let path = self.paths.get(&leaf)?.clone();
         Some(LeafPlace { leaf, path })
     }
@@ -1075,7 +1082,7 @@ impl PresencePlan {
         let mut hits = Vec::new();
         let mut claimed = HashSet::new();
         for entry in entries.iter().copied().take(seed_count) {
-            if self.leaves.get(&entry).copied() != Some(seed_leaf) {
+            if self.leaves.get(&entry).map(|location| location.leaf) != Some(seed_leaf) {
                 return None;
             }
             if !self.verified_unique && !claimed.insert(entry) {
@@ -1090,7 +1097,7 @@ impl PresencePlan {
             if !self.verified_unique && !claimed.insert(entry) {
                 break;
             }
-            match self.leaves.get(&entry).copied() {
+            match self.leaves.get(&entry).map(|location| location.leaf) {
                 Some(leaf) => hits.push(Hit { entry, leaf }),
                 None => break,
             }
@@ -1161,27 +1168,22 @@ fn try_early_presence(
         u64::try_from(std::mem::size_of::<Entry>() + std::mem::size_of::<u32>())
             .unwrap_or(u64::MAX),
     );
-    let leaves = plan.leaves;
+    let mut leaves = plan.leaves;
     let paths = plan.paths;
     let member = super::profile::start();
-    let mut seen = HashSet::new();
-    if seen.try_reserve(entries.len()).is_err() {
-        super::profile::add_presence_member(member);
-        return Ok(None);
-    }
     let mut verified = 0_usize;
-    for entry in entries.iter().copied() {
+    for entry in entries {
         super::profile::note_duplicate_check_n(1);
-        if !seen.insert(entry) {
-            break;
-        }
-        if leaves.contains_key(&entry) {
-            super::profile::note_map_hit(1);
-            verified += 1;
-        } else {
+        let Some(location) = leaves.get_mut(entry) else {
             super::profile::note_map_miss();
             break;
+        };
+        if location.requested {
+            break;
         }
+        location.requested = true;
+        super::profile::note_map_hit(1);
+        verified += 1;
     }
     super::profile::add_presence_member(member);
     super::profile::note_presence_verified(count_u64(verified));
@@ -1220,7 +1222,16 @@ fn assemble_presence(flat: &[Entry], hints: Vec<LeafHint>) -> Option<PresencePla
             return None;
         }
         for entry in &flat[cursor..end] {
-            if leaves.insert(*entry, hint.id).is_some() {
+            if leaves
+                .insert(
+                    *entry,
+                    PostingLocation {
+                        leaf: hint.id,
+                        requested: false,
+                    },
+                )
+                .is_some()
+            {
                 super::profile::add_path_record(recorded);
                 return None;
             }
@@ -6574,6 +6585,28 @@ mod tests {
     }
 
     #[test]
+    fn presence_marks_stop_at_first_duplicate_or_missing_pair() {
+        let entries: Vec<Entry> = (1..=48).map(|id| ((id / 3) as i64, id)).collect();
+        let (mut store, root) = fill(small(), &entries);
+        let _guard = ForcePresenceMap::new();
+        let request = interleaved(&entries);
+        for stop in 3..request.len() {
+            for invalid in [request[0], (i64::MAX, u64::MAX)] {
+                let mut batch = request.clone();
+                batch[stop] = invalid;
+                let plan = try_early_presence(&mut store, root, &batch, small())
+                    .unwrap()
+                    .unwrap();
+                assert!(!plan.verified_unique);
+                for (index, entry) in request.iter().enumerate() {
+                    assert_eq!(plan.leaves[entry].requested, index < stop);
+                    assert!(plan.place(*entry).is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn early_uniqueness_requires_a_complete_request() {
         let entries: Vec<Entry> = (1..=48).map(|id| ((id / 3) as i64, id)).collect();
         let (mut store, root) = fill(small(), &entries);
@@ -6587,7 +6620,7 @@ mod tests {
                 .unwrap();
             assert_eq!(plan.verified_unique, extra.is_none());
             let suffix = &batch[1..];
-            let seed = plan.leaves[&suffix[0]];
+            let seed = plan.leaves[&suffix[0]].leaf;
             let hits = plan.hits(suffix, seed, 1).unwrap();
             assert_eq!(
                 hits.iter().map(|hit| hit.entry).collect::<Vec<_>>(),

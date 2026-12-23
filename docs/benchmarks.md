@@ -6588,3 +6588,65 @@ The analyzer checks equal affected counts, verified counts, WAL lengths,
 frame counts, dirty page counts, bulk spans, merges, freed pages and leaf
 decodes. The fixture checks reopened rows, IDs, next ID, index postings,
 checksums and empty WAL. Raw WAL bytes were not compared across builds.
+
+## Milestone 104 — Check membership and duplicates with one map lookup
+
+The early bulk-delete plan already maps each validated (key, row ID) pair
+to its leaf. Each location now starts with a clear request flag. The first
+lookup marks it. A missing pair or a second visit stops verification in
+request order. Keeping the location intact preserves path and suffix lookups.
+Only complete verification enables M103's shortcut. Tree validation, page
+allocation, WAL and recovery are unchanged.
+
+The new regression injects duplicates and misses at 45 positions each in
+a nonmonotonic request with repeated keys. It checks the exact prefix marked,
+the incomplete flag and continued availability of every posting.
+
+This removes the early membership set and its reservation. For 80,000
+distinct requested postings that set held 1,280,000 bytes of keys alone.
+On the benchmark target, size_of for (Entry, u32) and (Entry, PostingLocation)
+is 24 bytes in both cases. This is a layout estimate, not a peak memory
+measurement. The existing map_bytes counter reports key, row ID and leaf
+payload only.
+
+Run `cargo test --release --locked --lib profile_milestone101 -- --ignored --nocapture`
+with RUSTDB_SUSPEND_SYNC unset on 40822fb and M104. Eight process pairs in two blocks of four
+alternate the starting version within each block, reversing order in block two. Each process measures three fresh 100,000-row
+copies per workload per mode. Times are medians of 24 samples in milliseconds,
+baseline → M104. Map construction, membership and hit preparation are nested in
+recorded index time. Durable statements use separate recorder-off samples.
+
+| Delete | Map build | Membership | Hit preparation | Index | Statement | WAL frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| half | 1.670 → 1.602 | 0.855 → 0.454 | 0.617 → 0.625 | 11.191 → 10.904 | 52.362 → 53.347 | 1732 |
+| alternating | 1.587 → 1.665 | 0.898 → 0.479 | 0.619 → 0.634 | 12.713 → 13.145 | 58.902 → 63.060 | 2814 |
+| all | 1.742 → 1.790 | 1.990 → 1.036 | 1.282 → 1.426 | 21.364 → 21.282 | 65.923 → 72.495 | 2968 |
+| all-no-bucket | 0.000 → 0.000 | 0.000 → 0.000 | 0.000 → 0.000 | 13.850 → 13.665 | 57.559 → 61.778 | 2336 |
+| ten | 0.000 → 0.000 | 0.000 → 0.000 | 0.000 → 0.000 | 4.006 → 4.125 | 24.128 → 24.724 | 499 |
+
+Membership took 47–48% less time and improved in 23 of 24 affected
+process pairs. Map construction and later hit preparation showed no
+consistent improvement. All five durable medians increased, including
+both controls that bypass the early plan. One ID-only control pair differed
+by more than 500 ms. All observations are included.
+
+A temporary release harness then compared the two membership loops in
+one process using the same new map layout. It alternated order on identical
+fresh copies with recording off. Each pair checked equal results and final
+database bytes as well as the usual reopen, postings, row IDs, checksum and
+empty WAL checks. The difference column is the median of paired differences
+in ms, positive when the flag version was faster.
+
+| Delete | Separate set ms | Flag ms | Paired saving ms | Flag faster |
+| --- | ---: | ---: | ---: | ---: |
+| half | 56.391 | 56.240 | +0.151 | 11/20 |
+| alternating | 73.768 | 72.421 | +0.197 | 10/20 |
+| all | 78.737 | 78.919 | +0.253 | 10/20 |
+| all-no-bucket | 65.400 | 66.317 | -0.099 | 10/20 |
+| ten | 23.483 | 26.768 | -0.302 | 10/20 |
+
+The 100 paired comparisons show no reliable durable speedup. Keep the
+change for the eliminated allocation and lower membership cost. The
+separate-build survey also matched affected counts, verified counts,
+frame counts, WAL lengths, page counts, merges and leaf decodes. It did
+not compare raw WAL bytes.
