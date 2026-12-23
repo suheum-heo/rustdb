@@ -6497,3 +6497,49 @@ Recorded frame counts, WAL lengths, page counts, merge counts and leaf
 decodes matched across versions. Each run checks the model, reopened row IDs,
 index postings, checksums and empty WAL. These checks do not compare raw
 WAL bytes across binaries.
+
+## Milestone 102 — Read only leaf minima during bulk repacking
+
+The old-chain pass reserves all live leaf IDs and obtains the minimum
+posting of each leaf outside the replacement span. It previously allocated
+a vector of all postings on every leaf. The pass now retains one ID and
+one posting per leaf. It shares the chain walker with the full presence
+check and the first-posting reader with subtree minimum lookup. The latter
+checks the same header as full decoding. Other entries are fixed-width
+integer pairs with no extra decode-time checks.
+
+The page read sequence, cycle and backlink checks, whole-tree validation,
+reservation order, page formats and recovery protocol are unchanged.
+The regression test compares results and errors against full decoding for
+a valid chain, bad backlink, cycle, missing page and invalid counts.
+
+Run `cargo test --release --locked --lib profile_milestone101 -- --ignored --nocapture`
+with RUSTDB_SUSPEND_SYNC unset. Compare c0b61c5 with the chain timer added
+against M102. Four process pairs alternate the starting version. Each runs
+three samples per mode and workload on fresh 100,000-row copies. Medians
+below use 12 samples per version. The chain timing is nested inside index
+editing. Full leaf decode counts cover the entire recorded statement.
+Durable statement times use separate recorder-off samples. Times are in
+milliseconds, baseline → M102. The ID-only control drops the bucket index
+before timing.
+
+| Delete | Chain ms | Full leaf decodes | Index ms | Statement ms | WAL frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| half | 0.418 → 0.206 | 6763 → 5349 | 13.756 → 13.636 | 56.572 → 55.436 | 1732 |
+| alternating | 0.467 → 0.200 | 8501 → 7087 | 15.986 → 14.232 | 63.300 → 60.811 | 2814 |
+| all | 0.485 → 0.199 | 7946 → 6532 | 23.486 → 22.736 | 66.533 → 64.495 | 2968 |
+| all-no-bucket | 0.256 → 0.109 | 3937 → 3150 | 12.062 → 11.683 | 55.646 → 54.645 | 2336 |
+| ten | 0.396 → 0.168 | 7085 → 5671 | 3.913 → 3.643 | 22.070 → 22.270 | 499 |
+
+The chain median improved in all 20 workload pairs. Delete-all avoided
+1,414 full leaf decodes and cut chain time by 59%. This is a CPU and
+allocation saving. The same pages are still visited. Recorder-off times
+were noisier. Delete-all and alternating improved in three pairs each,
+half in two and ten in one. The ten-row median increased 0.20 ms. The
+statement differences are larger than the direct chain savings in several
+cases, so they cannot reliably be attributed to this change alone.
+
+Affected counts, WAL lengths and frame counts, dirty page counts, bulk spans,
+merges and freed page counts matched between builds. The survey checks
+reopened rows, IDs, next ID, index postings, checksums and empty WAL.
+It does not compare raw WAL bytes across binaries.

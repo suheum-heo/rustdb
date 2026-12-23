@@ -26254,7 +26254,8 @@ mod tests {
                             p.frames
                         );
                         println!(
-                            "bulk_delete kind={kind} rows={rows} n={n} survivors_ns={} validation_ns={}",
+                            "bulk_delete kind={kind} rows={rows} n={n} chain_ns={} survivors_ns={} validation_ns={}",
+                            p.bulk_chain.as_nanos(),
                             p.bulk_survivors.as_nanos(),
                             p.tree_validate.as_nanos()
                         );
