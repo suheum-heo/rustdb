@@ -685,24 +685,28 @@ fn bulk_rebalance(
     }
     let old_height = height(store, root)?;
     let old_internals = internal_ids(store, root)?;
-    let old_chain = leaf_chain(store, root)?;
+    let old_chain = {
+        #[cfg(test)]
+        let _timer = super::profile::Timer::new(|p| &mut p.bulk_chain);
+        leaf_minima(store, root)?
+    };
     let packed = pack_entries(&survivors, limits, whole)?;
     let span_ids: HashSet<u32> = span.iter().map(|leaf| leaf.id).collect();
     let mut prefix = Vec::new();
     let mut suffix = Vec::new();
     let mut seen_span = false;
     let mut passed_span = false;
-    for leaf in &old_chain {
-        if span_ids.contains(&leaf.id) {
+    for &(id, minimum) in &old_chain {
+        if span_ids.contains(&id) {
             if passed_span {
-                return Err(corrupt(leaf.id));
+                return Err(corrupt(id));
             }
             seen_span = true;
         } else if seen_span {
             passed_span = true;
-            suffix.push((leaf.id, leaf.entries[0]));
+            suffix.push((id, minimum));
         } else {
-            prefix.push((leaf.id, leaf.entries[0]));
+            prefix.push((id, minimum));
         }
     }
     if !seen_span {
@@ -717,7 +721,7 @@ fn bulk_rebalance(
     // Every replacement page is reserved before a leaf is rewritten. An id
     // that is already in this tree, including a live page left on the free
     // list, fails here and no leaf image is replaced.
-    let mut reserved: HashSet<u32> = old_chain.iter().map(|leaf| leaf.id).collect();
+    let mut reserved: HashSet<u32> = old_chain.iter().map(|&(id, _)| id).collect();
     reserved.extend(old_internals.iter().copied());
     let mut new_ids = Vec::with_capacity(packed.len());
     for index in 0..packed.len() {
@@ -2235,6 +2239,32 @@ fn load_leaf(store: &mut dyn Nodes, id: u32) -> Result<Loaded, DbError> {
 }
 
 fn leaf_chain(store: &mut dyn Nodes, root: u32) -> Result<Vec<Loaded>, DbError> {
+    walk_leaf_chain(store, root, |store, id| {
+        let leaf = load_leaf(store, id)?;
+        Ok((leaf.left, leaf.right, leaf))
+    })
+}
+
+// Bulk repacking needs only the page IDs and the minima outside the span.
+// Retain the full chain walk, including header and backlink checks.
+fn leaf_minima(store: &mut dyn Nodes, root: u32) -> Result<Vec<(u32, Entry)>, DbError> {
+    walk_leaf_chain(store, root, |store, id| {
+        let page = store.read_node(id)?;
+        let minimum = first_posting(&page)?;
+        let bytes = page.as_slice();
+        Ok((
+            read_u32(bytes, LEAF_LEFT),
+            read_u32(bytes, OFF_NEXT),
+            (id, minimum),
+        ))
+    })
+}
+
+fn walk_leaf_chain<T>(
+    store: &mut dyn Nodes,
+    root: u32,
+    read: impl Fn(&mut dyn Nodes, u32) -> Result<(u32, u32, T), DbError>,
+) -> Result<Vec<T>, DbError> {
     if root == 0 {
         return Ok(Vec::new());
     }
@@ -2246,13 +2276,13 @@ fn leaf_chain(store: &mut dyn Nodes, root: u32) -> Result<Vec<Loaded>, DbError> 
         if !seen.insert(id) || chain.len() > 1_000_000 {
             return Err(corrupt(id));
         }
-        let leaf = load_leaf(store, id)?;
-        if leaf.left != previous {
+        let (left, right, item) = read(store, id)?;
+        if left != previous {
             return Err(corrupt(id));
         }
         previous = id;
-        id = leaf.right;
-        chain.push(leaf);
+        id = right;
+        chain.push(item);
     }
     Ok(chain)
 }
@@ -3326,9 +3356,13 @@ fn subtree_min(store: &mut dyn Nodes, id: u32) -> Result<Entry, DbError> {
                 .ok_or_else(|| corrupt(leaf_id));
         }
     }
+    first_posting(&page)
+}
+
+fn first_posting(page: &Page) -> Result<Entry, DbError> {
     // The shared header checks guarantee a nonempty, bounded leaf. Decoding
     // the remaining fixed-width pairs performs no further validation.
-    leaf_count(&page)?;
+    leaf_count(page)?;
     let bytes = page.as_slice();
     Ok((read_i64(bytes, LEAF_BODY), read_u64(bytes, LEAF_BODY + 8)))
 }
@@ -3741,6 +3775,45 @@ mod tests {
                 assert!(validated_leftmost_child(&bad).is_err());
                 assert!(routed_child(&bad, (0, 0)).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn bulk_minima_match_full_chain_and_errors() {
+        for (left, right, count) in [
+            (1, 0, 2),
+            (0, 0, 2),
+            (1, 1, 2),
+            (1, 3, 2),
+            (1, 0, 0),
+            (1, 0, 255),
+        ] {
+            let mut store = Mem::new();
+            for id in [1, 2] {
+                let leaf = Leaf {
+                    entries: vec![(i64::MIN, id as u64), (i64::MAX, u64::MAX)],
+                    left: if id == 1 { 0 } else { left },
+                    right: if id == 1 { 2 } else { right },
+                };
+                let mut page = encode_leaf(id, &leaf).unwrap();
+                if id == 2 {
+                    write_u16(page.as_mut_slice(), LEAF_COUNT, count);
+                }
+                store.pages.insert(id, page);
+            }
+            let expected = leaf_chain(&mut store, 1)
+                .map(|chain| {
+                    chain
+                        .into_iter()
+                        .map(|leaf| (leaf.id, leaf.entries[0]))
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|e| e.to_string());
+            assert_eq!(
+                leaf_minima(&mut store, 1).map_err(|e| e.to_string()),
+                expected
+            );
+            assert_eq!(expected.is_ok(), (left, right, count) == (1, 0, 2));
         }
     }
 

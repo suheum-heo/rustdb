@@ -48,6 +48,8 @@ pub(crate) struct Profile {
     pub tree_validate: Duration,
     #[cfg(test)]
     pub bulk_survivors: Duration,
+    #[cfg(test)]
+    pub bulk_chain: Duration,
     /// In-memory ID and row-shape audit; nested inside preparation.
     #[cfg(test)]
     pub table_audit: Duration,
@@ -349,6 +351,7 @@ thread_local! {
         index_edit: Duration::ZERO,
         tree_validate: Duration::ZERO,
         bulk_survivors: Duration::ZERO,
+        bulk_chain: Duration::ZERO,
         table_audit: Duration::ZERO,
         table_fits: Duration::ZERO,
         select_collect: Duration::ZERO,
