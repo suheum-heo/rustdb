@@ -1046,6 +1046,9 @@ struct LeafPlace {
 /// Statement-local snapshot of one index. `live` is false after a rebuild
 /// frees or reallocates pages. Leaf ids in `leaves` are then unusable.
 struct PresencePlan {
+    // Only set if the early pass found every requested pair exactly once.
+    // The live plan is used only with suffixes of that same request.
+    verified_unique: bool,
     leaves: HashMap<Entry, u32>,
     paths: HashMap<u32, Vec<(u32, usize)>>,
     live: bool,
@@ -1064,6 +1067,8 @@ impl PresencePlan {
     /// Hits for a bulk suffix, or `None` when this snapshot does not name the
     /// seed leaf. The caller then uses the older per-posting check.
     fn hits(&self, entries: &[Entry], seed_leaf: u32, seed_count: usize) -> Option<Vec<Hit>> {
+        #[cfg(test)]
+        let _timer = super::profile::Timer::new(|p| &mut p.bulk_hits);
         if !self.live || seed_count > entries.len() {
             return None;
         }
@@ -1073,7 +1078,7 @@ impl PresencePlan {
             if self.leaves.get(&entry).copied() != Some(seed_leaf) {
                 return None;
             }
-            if !claimed.insert(entry) {
+            if !self.verified_unique && !claimed.insert(entry) {
                 return Some(hits);
             }
             hits.push(Hit {
@@ -1082,7 +1087,7 @@ impl PresencePlan {
             });
         }
         for entry in entries.iter().copied().skip(seed_count) {
-            if !claimed.insert(entry) {
+            if !self.verified_unique && !claimed.insert(entry) {
                 break;
             }
             match self.leaves.get(&entry).copied() {
@@ -1184,6 +1189,7 @@ fn try_early_presence(
     super::profile::note_presence_build_count();
     super::profile::note_early_plan();
     Ok(Some(PresencePlan {
+        verified_unique: verified == entries.len(),
         leaves,
         paths,
         live: true,
@@ -1226,6 +1232,7 @@ fn assemble_presence(flat: &[Entry], hints: Vec<LeafHint>) -> Option<PresencePla
         return None;
     }
     Some(PresencePlan {
+        verified_unique: false,
         leaves,
         paths,
         live: true,
@@ -6563,6 +6570,39 @@ mod tests {
             (left, middle, right) => {
                 panic!("damaged split presence={left:?} chain={middle:?} descent={right:?}")
             }
+        }
+    }
+
+    #[test]
+    fn early_uniqueness_requires_a_complete_request() {
+        let entries: Vec<Entry> = (1..=48).map(|id| ((id / 3) as i64, id)).collect();
+        let (mut store, root) = fill(small(), &entries);
+        let _guard = ForcePresenceMap::new();
+        let request = interleaved(&entries);
+        for extra in [None, Some(request[3]), Some((i64::MAX, u64::MAX))] {
+            let mut batch = request.clone();
+            batch.extend(extra);
+            let mut plan = try_early_presence(&mut store, root, &batch, small())
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan.verified_unique, extra.is_none());
+            let suffix = &batch[1..];
+            let seed = plan.leaves[&suffix[0]];
+            let hits = plan.hits(suffix, seed, 1).unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.entry).collect::<Vec<_>>(),
+                &request[1..]
+            );
+            plan.verified_unique = false;
+            let reference = plan.hits(suffix, seed, 1).unwrap();
+            assert!(
+                hits.iter()
+                    .map(|h| (h.entry, h.leaf))
+                    .eq(reference.iter().map(|h| (h.entry, h.leaf)))
+            );
+            assert!(plan.hits(suffix, 0, 1).is_none());
+            plan.live = false;
+            assert!(plan.hits(suffix, seed, 1).is_none());
         }
     }
 

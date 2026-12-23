@@ -6543,3 +6543,48 @@ Affected counts, WAL lengths and frame counts, dirty page counts, bulk spans,
 merges and freed page counts matched between builds. The survey checks
 reopened rows, IDs, next ID, index postings, checksums and empty WAL.
 It does not compare raw WAL bytes across binaries.
+
+## Milestone 103 — Reuse verified uniqueness during bulk deletion
+
+For unordered posting requests the early presence plan checks membership
+and uniqueness before mutation. Previously, preparing a bulk suffix built
+another hash set to check the same pairs. The plan now records whether the
+first pass verified every (key, row ID) pair. Every suffix of a unique list
+is unique, so a complete pass avoids those second insertions and allocations.
+The suffix still looks up leaf IDs and checks the seed. Missing or repeated
+pairs retain the original duplicate handling. Rebuilds still invalidate the
+plan. Tree validation, page layout, WAL and recovery are unchanged.
+
+The focused regression compares suffix results against the original check
+for a complete request, a late duplicate and a late missing posting. It
+also checks invalid seeds and invalidated plans.
+
+Run `cargo test --release --locked --lib profile_milestone101 -- --ignored --nocapture`
+with RUSTDB_SUSPEND_SYNC unset. Compare 8bb46c9 with the same diagnostics
+against M103. Four process pairs alternate which version runs first. Each
+process measures three fresh 100,000-row copies per workload per recording
+mode. Times below are medians of 12 samples in milliseconds, baseline → M103.
+Map build, membership and bulk hit preparation are nested in recorded index
+work. Durable statements are timed separately with recording off.
+
+| Delete | Map build | Membership | Hit preparation | Index | Statement | WAL frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| half | 1.707 → 1.695 | 0.895 → 0.897 | 1.862 → 0.657 | 13.108 → 11.587 | 54.348 → 52.775 | 1732 |
+| alternating | 1.662 → 1.569 | 0.910 → 0.904 | 1.839 → 0.579 | 14.111 → 12.614 | 60.545 → 58.498 | 2814 |
+| all | 1.709 → 1.673 | 1.853 → 1.842 | 3.758 → 1.193 | 22.216 → 19.524 | 65.200 → 62.259 | 2968 |
+| all-no-bucket | 0.000 → 0.000 | 0.000 → 0.000 | 0.000 → 0.000 | 11.444 → 11.348 | 53.128 → 51.564 | 2336 |
+| ten | 0.000 → 0.000 | 0.000 → 0.000 | 0.000 → 0.000 | 3.614 → 3.505 | 22.757 → 23.119 | 499 |
+
+Bulk hit preparation improved in all 12 pairs across the three affected
+workloads. Delete-all verified 80,000 bucket postings, cut hit preparation
+by 68.3% and reduced median durable time by 4.5%, improving in four pairs.
+Half and alternating statement medians improved in two and three pairs
+respectively. The fourth alternating baseline pair was unusually slow
+(118.8 ms gap in process medians). All samples remain included. Neither
+the ID-only nor ten-row control uses the early plan. Their timing changes
+illustrate noise in the durable comparisons.
+
+The analyzer checks equal affected counts, verified counts, WAL lengths,
+frame counts, dirty page counts, bulk spans, merges, freed pages and leaf
+decodes. The fixture checks reopened rows, IDs, next ID, index postings,
+checksums and empty WAL. Raw WAL bytes were not compared across builds.
