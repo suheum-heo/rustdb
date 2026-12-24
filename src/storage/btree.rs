@@ -219,7 +219,7 @@ fn delete_with_plan(
         } else {
             plan.as_ref()
                 .filter(|plan| plan.live)
-                .and_then(|plan| plan.place(entries[cursor]))
+                .and_then(|plan| plan.place(&entries[cursor..]))
         };
         let (path, leaf_id) = if let Some(place) = cached {
             (place.path, place.leaf)
@@ -1050,23 +1050,33 @@ struct PostingLocation {
     requested: bool,
 }
 
-/// Statement-local snapshot of one index. `live` is false after a rebuild
-/// frees or reallocates pages. Leaf ids in `leaves` are then unusable.
-struct PresencePlan {
-    // Only set if the early pass found every requested pair exactly once.
-    // The live plan is used only with suffixes of that same request.
-    verified_unique: bool,
+struct PresenceMap {
     leaves: HashMap<Entry, PostingLocation>,
+    paths: HashMap<u32, Vec<(u32, usize)>>,
+}
+
+enum Locations {
+    // The live plan only sees suffixes of the same immutable request.
+    Verified(Vec<u32>),
+    Partial(HashMap<Entry, PostingLocation>),
+}
+
+/// Statement-local snapshot. A rebuild invalidates both location forms.
+struct PresencePlan {
+    locations: Locations,
     paths: HashMap<u32, Vec<(u32, usize)>>,
     live: bool,
 }
 
 impl PresencePlan {
-    fn place(&self, entry: Entry) -> Option<LeafPlace> {
+    fn place(&self, suffix: &[Entry]) -> Option<LeafPlace> {
         if !self.live {
             return None;
         }
-        let leaf = self.leaves.get(&entry)?.leaf;
+        let leaf = match &self.locations {
+            Locations::Verified(ids) => *ids.get(ids.len().checked_sub(suffix.len())?)?,
+            Locations::Partial(leaves) => leaves.get(suffix.first()?)?.leaf,
+        };
         let path = self.paths.get(&leaf)?.clone();
         Some(LeafPlace { leaf, path })
     }
@@ -1079,13 +1089,29 @@ impl PresencePlan {
         if !self.live || seed_count > entries.len() {
             return None;
         }
+        let leaves = match &self.locations {
+            Locations::Verified(ids) => {
+                let suffix = &ids[ids.len().checked_sub(entries.len())?..];
+                if entries.len() < 2 || suffix[..seed_count].iter().any(|&id| id != seed_leaf) {
+                    return None;
+                }
+                return Some(
+                    entries
+                        .iter()
+                        .zip(suffix)
+                        .map(|(&entry, &leaf)| Hit { entry, leaf })
+                        .collect(),
+                );
+            }
+            Locations::Partial(leaves) => leaves,
+        };
         let mut hits = Vec::new();
         let mut claimed = HashSet::new();
         for entry in entries.iter().copied().take(seed_count) {
-            if self.leaves.get(&entry).map(|location| location.leaf) != Some(seed_leaf) {
+            if leaves.get(&entry).map(|location| location.leaf) != Some(seed_leaf) {
                 return None;
             }
-            if !self.verified_unique && !claimed.insert(entry) {
+            if !claimed.insert(entry) {
                 return Some(hits);
             }
             hits.push(Hit {
@@ -1094,10 +1120,10 @@ impl PresencePlan {
             });
         }
         for entry in entries.iter().copied().skip(seed_count) {
-            if !self.verified_unique && !claimed.insert(entry) {
+            if !claimed.insert(entry) {
                 break;
             }
-            match self.leaves.get(&entry).map(|location| location.leaf) {
+            match leaves.get(&entry).map(|location| location.leaf) {
                 Some(leaf) => hits.push(Hit { entry, leaf }),
                 None => break,
             }
@@ -1168,10 +1194,18 @@ fn try_early_presence(
         u64::try_from(std::mem::size_of::<Entry>() + std::mem::size_of::<u32>())
             .unwrap_or(u64::MAX),
     );
+    drop(flat);
     let mut leaves = plan.leaves;
     let paths = plan.paths;
     let member = super::profile::start();
-    let mut verified = 0_usize;
+    let mut ids = Vec::new();
+    if ids
+        .try_reserve_exact(entries.len().min(leaves.len()))
+        .is_err()
+    {
+        super::profile::add_presence_member(member);
+        return Ok(None);
+    }
     for entry in entries {
         super::profile::note_duplicate_check_n(1);
         let Some(location) = leaves.get_mut(entry) else {
@@ -1183,16 +1217,20 @@ fn try_early_presence(
         }
         location.requested = true;
         super::profile::note_map_hit(1);
-        verified += 1;
+        ids.push(location.leaf);
     }
+    let verified = ids.len();
     super::profile::add_presence_member(member);
     super::profile::note_presence_verified(count_u64(verified));
     super::profile::note_map_bytes(payload);
     super::profile::note_presence_build_count();
     super::profile::note_early_plan();
     Ok(Some(PresencePlan {
-        verified_unique: verified == entries.len(),
-        leaves,
+        locations: if verified == entries.len() {
+            Locations::Verified(ids)
+        } else {
+            Locations::Partial(leaves)
+        },
         paths,
         live: true,
     }))
@@ -1203,7 +1241,7 @@ fn try_early_presence(
 /// `try_reserve` failure drops the hints and leaves the request unconsumed.
 /// A duplicate pair or a count that does not match the validated entries
 /// means the hints are not a snapshot of that walk.
-fn assemble_presence(flat: &[Entry], hints: Vec<LeafHint>) -> Option<PresencePlan> {
+fn assemble_presence(flat: &[Entry], hints: Vec<LeafHint>) -> Option<PresenceMap> {
     let recorded = super::profile::start();
     let mut leaves = HashMap::new();
     let mut paths = HashMap::new();
@@ -1242,12 +1280,7 @@ fn assemble_presence(flat: &[Entry], hints: Vec<LeafHint>) -> Option<PresencePla
     if cursor != flat.len() || leaves.len() != flat.len() {
         return None;
     }
-    Some(PresencePlan {
-        verified_unique: false,
-        leaves,
-        paths,
-        live: true,
-    })
+    Some(PresenceMap { leaves, paths })
 }
 
 fn early_map_eligible(suffix: usize, estimate: &ScanEstimate) -> bool {
@@ -6597,10 +6630,12 @@ mod tests {
                 let plan = try_early_presence(&mut store, root, &batch, small())
                     .unwrap()
                     .unwrap();
-                assert!(!plan.verified_unique);
+                let Locations::Partial(leaves) = &plan.locations else {
+                    panic!("incomplete request")
+                };
                 for (index, entry) in request.iter().enumerate() {
-                    assert_eq!(plan.leaves[entry].requested, index < stop);
-                    assert!(plan.place(*entry).is_some());
+                    assert_eq!(leaves[entry].requested, index < stop);
+                    assert!(plan.place(std::slice::from_ref(entry)).is_some());
                 }
             }
         }
@@ -6618,16 +6653,30 @@ mod tests {
             let mut plan = try_early_presence(&mut store, root, &batch, small())
                 .unwrap()
                 .unwrap();
-            assert_eq!(plan.verified_unique, extra.is_none());
+            assert_eq!(
+                matches!(plan.locations, Locations::Verified(_)),
+                extra.is_none()
+            );
             let suffix = &batch[1..];
-            let seed = plan.leaves[&suffix[0]].leaf;
+            let seed = plan.place(suffix).unwrap().leaf;
             let hits = plan.hits(suffix, seed, 1).unwrap();
             assert_eq!(
                 hits.iter().map(|hit| hit.entry).collect::<Vec<_>>(),
                 &request[1..]
             );
-            plan.verified_unique = false;
-            let reference = plan.hits(suffix, seed, 1).unwrap();
+            let mut incomplete = batch.clone();
+            incomplete.push(request[0]);
+            let fallback = try_early_presence(&mut store, root, &incomplete, small())
+                .unwrap()
+                .unwrap();
+            let reference = fallback.hits(suffix, seed, 1).unwrap();
+            for start in 0..batch.len() {
+                let tail = &batch[start..];
+                assert_eq!(
+                    plan.place(tail).map(|p| p.leaf),
+                    fallback.place(tail).map(|p| p.leaf)
+                );
+            }
             assert!(
                 hits.iter()
                     .map(|h| (h.entry, h.leaf))

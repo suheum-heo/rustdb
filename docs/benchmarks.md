@@ -6650,3 +6650,72 @@ change for the eliminated allocation and lower membership cost. The
 separate-build survey also matched affected counts, verified counts,
 frame counts, WAL lengths, page counts, merges and leaf decodes. It did
 not compare raw WAL bytes.
+
+## Milestone 105 — Reuse leaf IDs from posting verification
+
+A complete early presence check now records leaf IDs in request order
+and releases the posting map before mutation. The live plan receives only
+suffixes of the original immutable request. The suffix length selects the
+corresponding tail of the ID vector. Bulk hit preparation checks the seed
+IDs and pairs the remaining IDs with postings without hashing them again.
+The exact-length iterator also allows one allocation for the hit vector.
+
+Missing and duplicate pairs retain the map and the original duplicate
+checks. The ID vector reservation is bounded by the smaller of the request
+and the map. Reservation failure falls back to ordinary verification. The
+validated flat entries are dropped before reserving the IDs. Rebuilds still
+invalidate the plan. Tree validation, page layout, WAL and recovery rules
+are unchanged.
+
+For 80,000 verified bucket postings, 320,000 bytes of IDs replace a map
+containing 1,600,000 bytes of logical key, row ID and leaf ID payload
+after verification. The map is still built. These numbers exclude capacity,
+allocator overhead and paths and do not measure peak memory.
+
+Run `cargo test --release --locked --lib profile_milestone101 -- --ignored --nocapture`
+with RUSTDB_SUSPEND_SYNC unset on f217e61 and M105. Four process pairs
+alternate the starting version. Each process measures three fresh 100,000-row
+copies per workload per mode. Times are medians of 12 samples in milliseconds,
+baseline → M105. Recorded build, membership and hit times are nested in
+index work. Durable statements use separate recorder-off samples.
+
+| Delete | Map build | Membership | Hit preparation | Index | Statement | WAL frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| half | 1.603 → 1.771 | 0.465 → 0.551 | 0.638 → 0.023 | 11.728 → 11.904 | 53.995 → 54.613 | 1732 |
+| alternating | 1.568 → 1.620 | 0.507 → 0.546 | 0.634 → 0.024 | 13.119 → 13.396 | 61.121 → 67.394 | 2814 |
+| all | 1.611 → 1.719 | 0.992 → 1.110 | 1.297 → 0.045 | 19.683 → 19.474 | 64.872 → 67.655 | 2968 |
+| all-no-bucket | 0.000 → 0.000 | 0.000 → 0.000 | 0.000 → 0.000 | 12.338 → 12.369 | 56.844 → 59.927 | 2336 |
+| ten | 0.000 → 0.000 | 0.000 → 0.000 | 0.000 → 0.000 | 3.947 → 3.740 | 23.634 → 22.281 | 499 |
+
+Hit preparation improved in all 12 affected process pairs. Membership cost
+rose as the check also saved the IDs. The three affected durable statement
+medians were slower in separate builds, particularly alternating deletes.
+The ID-only control also slowed despite bypassing this path.
+
+A temporary release harness therefore compared retaining the verified map
+and reusing the vector in one binary. It alternated the first arm on 20
+identical fresh-copy pairs per workload with recording off. The baseline
+arm used the original map lookups and skipped ID vector allocation and
+population. Positive paired savings favor the vector. This comparison
+isolates the two paths within the candidate build.
+
+| Delete | Map ms | Vector ms | Median paired saving ms | Vector faster |
+| --- | ---: | ---: | ---: | ---: |
+| half | 56.211 | 54.850 | +1.083 | 12/20 |
+| alternating | 63.291 | 61.760 | +0.211 | 10/20 |
+| all | 66.544 | 68.445 | -2.244 | 9/20 |
+| all-no-bucket | 75.315 | 75.408 | -1.190 | 9/20 |
+| ten | 27.402 | 26.065 | -0.283 | 8/20 |
+
+All 100 paired results and final database files matched. Reopen checks
+covered row contents, IDs, counters, postings, checksums and empty WAL.
+Separate builds also matched frame and WAL byte counts, page counts, merges,
+leaf decodes and verified posting counts. Raw WAL contents were not compared.
+
+Keep the change for reduced retained data and lower preparation costs.
+Summing the three disjoint recorded phases (map construction, membership,
+hit preparation) within each sample gives medians of 2.652 → 2.331 ms
+for half, 2.784 → 2.194 ms for alternating and 3.862 → 2.985 ms for all.
+That sum improved in 11 of 12 affected process pairs. It excludes map
+destruction and other index work. Durable latency remains inconclusive,
+with delete-all slower in both comparisons. No end-to-end gain is claimed.
