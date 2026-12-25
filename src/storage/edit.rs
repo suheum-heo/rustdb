@@ -1153,9 +1153,14 @@ impl Editor {
         let page = self.pages.get(&pager_link.page).ok_or_else(|| {
             DbError::Internal(format!("page {} is not in the edit set", pager_link.page))
         })?;
-        let bytes = page::cell(page, pager_link.slot)?.to_vec();
-        let record = record::decode_record(&bytes).map_err(|_| page::corrupt(pager_link.page))?;
-        Ok((record.prev, record.next))
+        let bytes = page::cell(page, pager_link.slot)?;
+        #[cfg(test)]
+        if OWNED_LINKS.with(|flag| flag.get()) {
+            let copy = bytes.to_vec();
+            let row = record::decode_record(&copy).map_err(|_| page::corrupt(pager_link.page))?;
+            return Ok((row.prev, row.next));
+        }
+        record::decode_links(bytes).map_err(|_| page::corrupt(pager_link.page))
     }
 
     fn ensure(&mut self, pager: &mut Pager, id: u32) -> Result<(), DbError> {
@@ -1779,6 +1784,28 @@ fn per_row_unlink() -> bool {
 #[cfg(test)]
 thread_local! {
     static FORCE_DOOMED_PATCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static OWNED_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct OwnedLinks(bool);
+
+#[cfg(test)]
+impl OwnedLinks {
+    pub(crate) fn new() -> Self {
+        Self(OWNED_LINKS.with(|flag| flag.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for OwnedLinks {
+    fn drop(&mut self) {
+        OWNED_LINKS.with(|flag| flag.set(self.0));
+    }
 }
 
 #[cfg(test)]

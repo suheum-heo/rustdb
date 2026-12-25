@@ -6763,3 +6763,44 @@ with valid checksums and an empty WAL. Recorded WAL lengths and frame
 counts matched. A separate two-table regression forces failure after log
 sync and compares WAL bytes, recovered rows and database bytes for partial,
 alternating and complete deletion, checking the retained table count.
+
+## Milestone 107 — Validate neighbor links without allocating row values
+
+During an alternating delete, a surviving neighbor can be visited from
+both sides. Reading its links previously copied the cell and materialized
+all values, including owned text. The editor now borrows the page cell.
+Both full and links-only reads use the same parser. The links-only mode
+skips value storage but still checks the record header, value count,
+tags, lengths, UTF-8, Boolean encoding and exact end of input. Other editor
+operations using read_links also use this path. Page writes, patch order,
+WAL and recovery logic are unchanged.
+
+Run `cargo test --release --locked --lib profile_milestone107 -- --ignored --nocapture`
+with RUSTDB_SUSPEND_SYNC unset. The test compares copied cells and owned
+decoding with borrowed link reads in one binary on fresh 100,000-row
+copies with two indexes. The first arm alternates. Both arms warm up with
+COUNT. Setup, reopen and verification are outside the timer. The heap edit
+phase includes all heap work on the batch. Phase times use six instrumented
+pairs. Whole-statement times and paired savings use 20 separate recorder-off
+pairs. Times in milliseconds show owned → borrowed. Positive paired savings
+favor borrowed reads.
+
+| Delete | Heap edit | Durable statement | Paired saving | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| half | 6.880 → 3.489 | 49.117 → 45.273 | +2.863 | 19/20 |
+| alternating | 13.353 → 8.149 | 56.435 → 51.742 | +4.566 | 20/20 |
+| all | 1.182 → 1.168 | 57.947 → 57.984 | +0.371 | 11/20 |
+| ten | 0.650 → 0.652 | 23.292 → 23.697 | -0.608 | 9/20 |
+
+Deleting 50,000 alternating rows reduced median heap editing by 39.0%
+and durable statement time by 8.3%. The contiguous half case deletes
+49,999 rows and repeatedly patches the first survivor after the deleted
+range. Its statement median fell 7.8%. Delete-all skips doomed links.
+Neither delete-all nor ten-row deletion showed a consistent improvement.
+
+All 104 pairs produced equal database files, the expected reopened rows,
+valid checksums and an empty WAL. Recorded WAL lengths and frame counts
+matched. An injected failure after log sync also produced identical WAL
+bytes, recovered rows and database files on two-table partial, alternating
+and full deletes. Parser tests cover truncation, byte mutations, trailing
+data, invalid UTF-8 and malformed Boolean payloads.

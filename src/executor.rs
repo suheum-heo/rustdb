@@ -31145,6 +31145,15 @@ mod tests {
 
     #[test]
     fn batch_heap_release_matches_rescan_wal_with_other_tables() {
+        check_batch_recovery(crate::storage::RescanHeap::new);
+    }
+
+    #[test]
+    fn borrowed_neighbor_links_match_owned_wal_and_recovery() {
+        check_batch_recovery(crate::storage::OwnedLinks::new);
+    }
+
+    fn check_batch_recovery<G>(reference: fn() -> G) {
         let (_dir, base) = seed_delete_db("release-wal", 1000, 0x3100);
         let mut db = Database::open(&base).unwrap();
         db.execute("CREATE TABLE retained (n INT); INSERT INTO retained VALUES (1),(2);")
@@ -31155,8 +31164,8 @@ mod tests {
             "DELETE FROM users WHERE active = TRUE;",
             "DELETE FROM users WHERE TRUE;",
         ] {
-            let run = |rescan: bool| {
-                let _guard = rescan.then(crate::storage::RescanHeap::new);
+            let run = |baseline: bool| {
+                let _guard = baseline.then(reference);
                 let (_dir, path, mut db) = open_copy(&base, "release-copy");
                 db.set_inject(crate::storage::Inject::AfterLogSync);
                 assert!(db.execute(sql).is_err());
@@ -31179,19 +31188,33 @@ mod tests {
     #[test]
     #[ignore = "paired durable heap release survey"]
     fn profile_milestone106() {
+        paired_heap_survey("m106", crate::storage::RescanHeap::new, |p| p.heap_release);
+    }
+
+    #[test]
+    #[ignore = "paired durable neighbor-link survey"]
+    fn profile_milestone107() {
+        paired_heap_survey("m107", crate::storage::OwnedLinks::new, |p| p.heap_edit);
+    }
+
+    fn paired_heap_survey<G>(
+        label: &str,
+        reference: fn() -> G,
+        phase: fn(&crate::storage::Profile) -> std::time::Duration,
+    ) {
         assert_ne!(std::env::var("RUSTDB_SUSPEND_SYNC").as_deref(), Ok("1"));
         let _phases = crate::storage::enable_phases();
         crate::storage::set_phases_enabled(false);
-        let (_dir, base) = seed_delete_db("m106", 100_000, 0x3100);
+        let (_dir, base) = seed_delete_db(label, 100_000, 0x3100);
         for kind in ["half", "alternating", "all", "ten"] {
             let sql = milestone39_sql(kind, 100_000);
             let (expected, _, count) = milestone54_model(kind, 100_000);
             for n in 0..26 {
                 let record = n >= 20;
-                let run = |rescan: bool| {
-                    let (_copy, path, mut db) = open_copy(&base, "m106-copy");
+                let run = |baseline: bool| {
+                    let (_copy, path, mut db) = open_copy(&base, label);
                     db.execute("SELECT COUNT(*) FROM users;").unwrap();
-                    let _guard = rescan.then(crate::storage::RescanHeap::new);
+                    let _guard = baseline.then(reference);
                     crate::storage::reset_phases();
                     crate::storage::set_phases_enabled(record);
                     let start = std::time::Instant::now();
@@ -31206,8 +31229,8 @@ mod tests {
                     assert_eq!(wal_len(&path), 0);
                     assert_checksums(&path);
                     println!(
-                        "m106 {kind} {n} {record} {rescan} {wall} {} {} {} {} {}",
-                        phases.heap_release.as_nanos(),
+                        "{label} {kind} {n} {record} {baseline} {wall} {} {} {} {} {}",
+                        phase(&phases).as_nanos(),
                         phases.index_rebuild.as_nanos(),
                         phases.index_release.as_nanos(),
                         phases.wal_bytes,

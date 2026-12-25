@@ -94,6 +94,17 @@ fn encode_record_owned_reference(record: &StoredRecord) -> Result<Vec<u8>, DbErr
 }
 
 pub(crate) fn decode_record(bytes: &[u8]) -> Result<StoredRecord, DbError> {
+    parse_record::<true>(bytes)
+}
+
+/// Check the complete record before patching either neighbor link. The
+/// caller only needs the links, so avoid allocating owned cell values.
+pub(crate) fn decode_links(bytes: &[u8]) -> Result<(Link, Link), DbError> {
+    let row = parse_record::<false>(bytes)?;
+    Ok((row.prev, row.next))
+}
+
+fn parse_record<const KEEP: bool>(bytes: &[u8]) -> Result<StoredRecord, DbError> {
     if bytes.len() < RECORD_PREFIX {
         return Err(corrupt_file());
     }
@@ -107,11 +118,13 @@ pub(crate) fn decode_record(bytes: &[u8]) -> Result<StoredRecord, DbError> {
     if count > bytes.len() - cursor {
         return Err(corrupt_file());
     }
-    let mut values = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(if KEEP { count } else { 0 });
     for _ in 0..count {
-        let (value, next_cursor) = decode_value(bytes, cursor)?;
+        let (value, next_cursor) = decode_value::<KEEP>(bytes, cursor)?;
         cursor = next_cursor;
-        values.push(value);
+        if let Some(value) = value {
+            values.push(value);
+        }
     }
     if cursor != bytes.len() {
         return Err(corrupt_file());
@@ -257,15 +270,18 @@ fn encode_value(bytes: &mut Vec<u8>, value: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
-fn decode_value(bytes: &[u8], cursor: usize) -> Result<(Value, usize), DbError> {
+fn decode_value<const KEEP: bool>(
+    bytes: &[u8],
+    cursor: usize,
+) -> Result<(Option<Value>, usize), DbError> {
     let tag = *bytes.get(cursor).ok_or_else(corrupt_file)?;
     let mut cursor = cursor + 1;
     let value = match tag {
-        TAG_NULL => Value::Null,
+        TAG_NULL => KEEP.then_some(Value::Null),
         TAG_INTEGER => {
             let array = copy_array::<8>(bytes, cursor)?;
             cursor += 8;
-            Value::Integer(i64::from_le_bytes(array))
+            KEEP.then_some(Value::Integer(i64::from_le_bytes(array)))
         }
         TAG_TEXT => {
             let len = u32::from_le_bytes(copy_array(bytes, cursor)?) as usize;
@@ -274,14 +290,14 @@ fn decode_value(bytes: &[u8], cursor: usize) -> Result<(Value, usize), DbError> 
             let text = bytes.get(cursor..end).ok_or_else(corrupt_file)?;
             cursor = end;
             let text = std::str::from_utf8(text).map_err(|_| corrupt_file())?;
-            Value::Text(text.to_string())
+            KEEP.then(|| Value::Text(text.to_string()))
         }
         TAG_BOOLEAN => {
             let byte = *bytes.get(cursor).ok_or_else(corrupt_file)?;
             cursor += 1;
             match byte {
-                0 => Value::Boolean(false),
-                1 => Value::Boolean(true),
+                0 => KEEP.then_some(Value::Boolean(false)),
+                1 => KEEP.then_some(Value::Boolean(true)),
                 _ => return Err(corrupt_file()),
             }
         }
@@ -555,6 +571,46 @@ mod tests {
         assert_eq!(decoded.prev, NULL_LINK);
         assert_eq!(decoded.next, Link { page: 4, slot: 7 });
         assert_eq!(decoded.values, values);
+    }
+
+    #[test]
+    fn link_reads_validate_the_entire_record() {
+        let bytes = encode_record_parts(
+            17,
+            Link { page: 4, slot: 2 },
+            Link { page: 5, slot: 3 },
+            &[
+                Value::Null,
+                Value::Integer(i64::MIN),
+                Value::Text("猫".into()),
+                Value::Boolean(true),
+            ],
+        )
+        .unwrap();
+        let compare = |input: &[u8]| {
+            let expected = decode_record(input)
+                .map(|r| (r.prev, r.next))
+                .map_err(|e| e.to_string());
+            assert_eq!(decode_links(input).map_err(|e| e.to_string()), expected);
+        };
+        for len in 0..=bytes.len() {
+            compare(&bytes[..len]);
+        }
+        for i in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            for byte in [0, 1, 2, 255] {
+                changed[i] = byte;
+                compare(&changed);
+            }
+        }
+        let mut bad = bytes.clone();
+        bad.push(0);
+        assert!(decode_links(&bad).is_err());
+        for offset in [bytes.len() - 1, bytes.len() - 3] {
+            let mut bad = bytes.clone();
+            bad[offset] = 255;
+            assert!(decode_links(&bad).is_err());
+        }
     }
 
     #[test]
