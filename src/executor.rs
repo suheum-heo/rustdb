@@ -26254,6 +26254,12 @@ mod tests {
                             p.frames
                         );
                         println!(
+                            "release kind={kind} n={n} heap_ns={} rebuild_ns={} index_free_ns={}",
+                            p.heap_release.as_nanos(),
+                            p.index_rebuild.as_nanos(),
+                            p.index_release.as_nanos()
+                        );
+                        println!(
                             "bulk_delete kind={kind} rows={rows} n={n} hits_ns={} build_ns={} member_ns={} verified={} chain_ns={} survivors_ns={} validation_ns={}",
                             p.bulk_hits.as_nanos(),
                             p.presence_build.as_nanos(),
@@ -31134,6 +31140,83 @@ mod tests {
                 half,
                 crate::storage::Inject::DuringCheckpoint(1),
             );
+        }
+    }
+
+    #[test]
+    fn batch_heap_release_matches_rescan_wal_with_other_tables() {
+        let (_dir, base) = seed_delete_db("release-wal", 1000, 0x3100);
+        let mut db = Database::open(&base).unwrap();
+        db.execute("CREATE TABLE retained (n INT); INSERT INTO retained VALUES (1),(2);")
+            .unwrap();
+        drop(db);
+        for sql in [
+            "DELETE FROM users WHERE id < 500;",
+            "DELETE FROM users WHERE active = TRUE;",
+            "DELETE FROM users WHERE TRUE;",
+        ] {
+            let run = |rescan: bool| {
+                let _guard = rescan.then(crate::storage::RescanHeap::new);
+                let (_dir, path, mut db) = open_copy(&base, "release-copy");
+                db.set_inject(crate::storage::Inject::AfterLogSync);
+                assert!(db.execute(sql).is_err());
+                let log = wal_bytes(&path);
+                assert!(!log.is_empty());
+                drop(db);
+                let mut reopened = Database::open(&path).unwrap();
+                assert_eq!(
+                    query(&mut reopened, "SELECT COUNT(*) FROM retained;").rows,
+                    vec![vec![Value::Integer(2)]]
+                );
+                let rows = table_rows(&mut reopened);
+                assert_checksums(&path);
+                (log, rows, db_file(&path))
+            };
+            assert_eq!(run(false), run(true));
+        }
+    }
+
+    #[test]
+    #[ignore = "paired durable heap release survey"]
+    fn profile_milestone106() {
+        assert_ne!(std::env::var("RUSTDB_SUSPEND_SYNC").as_deref(), Ok("1"));
+        let _phases = crate::storage::enable_phases();
+        crate::storage::set_phases_enabled(false);
+        let (_dir, base) = seed_delete_db("m106", 100_000, 0x3100);
+        for kind in ["half", "alternating", "all", "ten"] {
+            let sql = milestone39_sql(kind, 100_000);
+            let (expected, _, count) = milestone54_model(kind, 100_000);
+            for n in 0..26 {
+                let record = n >= 20;
+                let run = |rescan: bool| {
+                    let (_copy, path, mut db) = open_copy(&base, "m106-copy");
+                    db.execute("SELECT COUNT(*) FROM users;").unwrap();
+                    let _guard = rescan.then(crate::storage::RescanHeap::new);
+                    crate::storage::reset_phases();
+                    crate::storage::set_phases_enabled(record);
+                    let start = std::time::Instant::now();
+                    let result = db.execute(&sql).unwrap();
+                    let wall = start.elapsed().as_nanos();
+                    let phases = crate::storage::take_phases();
+                    crate::storage::set_phases_enabled(false);
+                    assert_eq!(result, vec![StatementResult::Delete { count }]);
+                    drop(db);
+                    let reopened = Database::open(&path).unwrap();
+                    assert_eq!(reopened.table("users").unwrap().rows(), expected);
+                    assert_eq!(wal_len(&path), 0);
+                    assert_checksums(&path);
+                    println!(
+                        "m106 {kind} {n} {record} {rescan} {wall} {} {} {} {} {}",
+                        phases.heap_release.as_nanos(),
+                        phases.index_rebuild.as_nanos(),
+                        phases.index_release.as_nanos(),
+                        phases.wal_bytes,
+                        phases.frames
+                    );
+                    db_file(&path)
+                };
+                assert_eq!(run(n % 2 == 0), run(n % 2 != 0));
+            }
         }
     }
 

@@ -6719,3 +6719,47 @@ for half, 2.784 → 2.194 ms for alternating and 3.862 → 2.985 ms for all.
 That sum improved in 11 of 12 affected process pairs. It excludes map
 destruction and other index work. Durable latency remains inconclusive,
 with delete-all slower in both comparisons. No end-to-end gain is claimed.
+
+## Milestone 106 — Avoid repeated survivor scans during batch heap release
+
+On aad513f, the first survey of 100,000 rows showed a 4.49 ms median
+heap release phase for DELETE WHERE id < 50000. Repacking and rebuilding
+the indexes took 0.17 ms and releasing old index pages took 0.24 ms.
+The batch already collects every page referenced by a surviving row,
+including rows of other tables. The old release loop then searched all
+retained links again for every candidate page. A contiguous partial delete
+can have many empty pages and many retained rows at the same time.
+
+The batch now relies on the existing survivor set. Link patching and
+catalog updates do not relocate surviving rows. Release still deduplicates
+page IDs, loads each candidate and checks its ID and heap type. Other
+callers still check the snapshot for live references. B-tree changes are
+test timers only. Page encoding, WAL and recovery logic are unchanged.
+
+Run `cargo test --release --locked --lib profile_milestone106 -- --ignored --nocapture`
+with RUSTDB_SUSPEND_SYNC unset. Each pair alternates the starting path
+on fresh copies of the same 100,000-row database with two indexes. Both
+paths warm up with COUNT. The reference forces the per-page link scan.
+Setup, reopen and comparison are outside the timer. Times in ms show
+reference → M106. Heap release uses six recorded pairs. Durable statement
+medians and median paired savings use 20 separate recorder-off pairs.
+Positive savings favor M106.
+
+| Delete | Heap release | Durable statement | Paired saving | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| half | 4.536 → 0.752 | 49.941 → 45.854 | +4.098 | 20/20 |
+| alternating | 0.208 → 0.207 | 55.844 → 55.868 | -0.062 | 10/20 |
+| all | 1.099 → 1.081 | 57.667 → 57.542 | -0.977 | 7/20 |
+| ten | 0.000 → 0.000 | 22.669 → 22.430 | +0.058 | 10/20 |
+
+The contiguous half case deletes 49,999 rows. Its statement median fell
+8.2% and the paired saving was positive in all 20 comparisons. Alternating
+deletion keeps rows on the pages. Delete-all leaves no users to scan.
+Neither showed a consistent benefit. Delete-all was slower in 13 pairs
+despite similar aggregate medians. Ten-row heap release rounded to zero.
+
+All 104 pairs matched final database bytes and reopened the expected rows
+with valid checksums and an empty WAL. Recorded WAL lengths and frame
+counts matched. A separate two-table regression forces failure after log
+sync and compares WAL bytes, recovered rows and database bytes for partial,
+alternating and complete deletion, checking the retained table count.
