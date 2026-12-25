@@ -51,6 +51,12 @@ pub(crate) struct Profile {
     #[cfg(test)]
     pub bulk_chain: Duration,
     #[cfg(test)]
+    pub heap_release: Duration,
+    #[cfg(test)]
+    pub index_rebuild: Duration,
+    #[cfg(test)]
+    pub index_release: Duration,
+    #[cfg(test)]
     pub bulk_hits: Duration,
     /// In-memory ID and row-shape audit; nested inside preparation.
     #[cfg(test)]
@@ -354,6 +360,9 @@ thread_local! {
         tree_validate: Duration::ZERO,
         bulk_survivors: Duration::ZERO,
         bulk_chain: Duration::ZERO,
+        heap_release: Duration::ZERO,
+        index_rebuild: Duration::ZERO,
+        index_release: Duration::ZERO,
         bulk_hits: Duration::ZERO,
         table_audit: Duration::ZERO,
         table_fits: Duration::ZERO,

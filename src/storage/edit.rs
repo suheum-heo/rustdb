@@ -825,6 +825,8 @@ impl Editor {
             live.tail = tail;
         }
         self.patch_catalog(pager, catalog_page, catalog_slot, next_row_id, head)?;
+        #[cfg(test)]
+        let release_timer = profile::Timer::new(|p| &mut p.heap_release);
         let mut released = HashSet::new();
         for &index in positions {
             let page_id = links[index].page;
@@ -834,8 +836,17 @@ impl Editor {
             // The free image does not depend on the deleted cells. Load the
             // page once so a non-heap page is left alone, then replace it.
             self.ensure(pager, page_id)?;
-            self.maybe_free_heap(page_id)?;
+            // surviving_pages covers every retained link in every table.
+            // Patching links and the catalog cannot move a retained row.
+            #[cfg(test)]
+            if RESCAN_HEAP.with(|flag| flag.get()) {
+                self.maybe_free_heap(page_id)?;
+                continue;
+            }
+            self.free_unreferenced_heap(page_id)?;
         }
+        #[cfg(test)]
+        drop(release_timer);
         profile::add_heap_edit(heap_mark);
 
         let index_mark = profile::start();
@@ -1079,9 +1090,6 @@ impl Editor {
     }
 
     fn maybe_free_heap(&mut self, page_id: u32) -> Result<(), DbError> {
-        if page_id == 0 || !self.pages.contains_key(&page_id) {
-            return Ok(());
-        }
         let still_used = self
             .snapshot
             .tables
@@ -1090,7 +1098,16 @@ impl Editor {
         if still_used {
             return Ok(());
         }
-        if page::page_type_of(&self.pages[&page_id]) != page::TYPE_HEAP {
+        self.free_unreferenced_heap(page_id)
+    }
+
+    fn free_unreferenced_heap(&mut self, page_id: u32) -> Result<(), DbError> {
+        if page_id == 0
+            || !self
+                .pages
+                .get(&page_id)
+                .is_some_and(|p| page::page_type_of(p) == page::TYPE_HEAP)
+        {
             return Ok(());
         }
         self.free_page(page_id)
@@ -1762,6 +1779,28 @@ fn per_row_unlink() -> bool {
 #[cfg(test)]
 thread_local! {
     static FORCE_DOOMED_PATCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static RESCAN_HEAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct RescanHeap(bool);
+
+#[cfg(test)]
+impl RescanHeap {
+    pub(crate) fn new() -> Self {
+        Self(RESCAN_HEAP.with(|flag| flag.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for RescanHeap {
+    fn drop(&mut self) {
+        RESCAN_HEAP.with(|flag| flag.set(self.0));
+    }
 }
 
 /// Patch every deleted neighbor, including a page that this batch frees.

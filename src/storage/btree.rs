@@ -690,6 +690,8 @@ fn bulk_rebalance(
         let _timer = super::profile::Timer::new(|p| &mut p.bulk_chain);
         leaf_minima(store, root)?
     };
+    #[cfg(test)]
+    let rebuild_timer = super::profile::Timer::new(|p| &mut p.index_rebuild);
     let packed = pack_entries(&survivors, limits, whole)?;
     let span_ids: HashSet<u32> = span.iter().map(|leaf| leaf.id).collect();
     let mut prefix = Vec::new();
@@ -796,6 +798,10 @@ fn bulk_rebalance(
     } else {
         internal_ids(store, new_root)?
     };
+    #[cfg(test)]
+    drop(rebuild_timer);
+    #[cfg(test)]
+    let release_timer = super::profile::Timer::new(|p| &mut p.index_release);
     let removed_internal = old_internals.len().saturating_sub(new_internals.len());
     let mut live: HashSet<u32> = chain.iter().map(|(id, _)| *id).collect();
     live.extend(new_internals.iter().copied());
@@ -808,6 +814,8 @@ fn bulk_rebalance(
         }
         free_page(store, id)?;
     }
+    #[cfg(test)]
+    drop(release_timer);
     validate(store, new_root, limits)
         .map_err(|error| DbError::Internal(format!("rebuilt index failed validation: {error}")))?;
     super::profile::note_scratch(scratch);
