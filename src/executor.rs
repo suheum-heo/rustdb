@@ -31153,6 +31153,11 @@ mod tests {
         check_batch_recovery(crate::storage::OwnedLinks::new);
     }
 
+    #[test]
+    fn single_neighbor_patch_matches_repeated_wal_and_recovery() {
+        check_batch_recovery(crate::storage::RepeatLinks::new);
+    }
+
     fn check_batch_recovery<G>(reference: fn() -> G) {
         let (_dir, base) = seed_delete_db("release-wal", 1000, 0x3100);
         let mut db = Database::open(&base).unwrap();
@@ -31162,6 +31167,8 @@ mod tests {
         for sql in [
             "DELETE FROM users WHERE id < 500;",
             "DELETE FROM users WHERE active = TRUE;",
+            "DELETE FROM users WHERE id = 1 OR id = 2 OR id = 4 OR id = 5 OR id = 8 OR id = 999 OR id = 1000;",
+            "DELETE FROM users WHERE id >= 30 AND id <= 870;",
             "DELETE FROM users WHERE TRUE;",
         ] {
             let run = |baseline: bool| {
@@ -31195,6 +31202,12 @@ mod tests {
     #[ignore = "paired durable neighbor-link survey"]
     fn profile_milestone107() {
         paired_heap_survey("m107", crate::storage::OwnedLinks::new, |p| p.heap_edit);
+    }
+
+    #[test]
+    #[ignore = "paired durable single neighbor patch survey"]
+    fn profile_milestone108() {
+        paired_heap_survey("m108", crate::storage::RepeatLinks::new, |p| p.heap_edit);
     }
 
     fn paired_heap_survey<G>(

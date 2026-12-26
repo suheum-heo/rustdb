@@ -781,6 +781,19 @@ impl Editor {
             }
         }
         let patch_doomed = patch_doomed_pages();
+        #[cfg(test)]
+        let repeat = REPEAT_LINKS.with(|flag| flag.get());
+        #[cfg(not(test))]
+        let repeat = false;
+
+        // Positions descend. Each deleted run is scanned backwards once,
+        // when its right survivor is first patched from either side.
+        let before_run = |end: usize| {
+            doomed[..end]
+                .iter()
+                .rposition(|&deleted| !deleted)
+                .map_or(NULL_LINK, |position| links[position])
+        };
         for &index in positions {
             let prev = if index == 0 {
                 NULL_LINK
@@ -794,13 +807,28 @@ impl Editor {
             };
             if prev != NULL_LINK && (patch_doomed || surviving_pages.contains(&prev.page)) {
                 self.ensure(pager, prev.page)?;
-                let (prev_prev, _) = self.read_links(prev)?;
+                let (mut prev_prev, _) = self.read_links(prev)?;
+                // A survivor between two runs gets both final links now.
+                // Keep the original writes to deleted cells: clearing their
+                // slots leaves the old payload bytes on disk.
+                if !repeat && index >= 2 && !doomed[index - 1] && doomed[index - 2] {
+                    prev_prev = before_run(index - 1);
+                }
                 self.patch(pager, prev, prev_prev, next)?;
             }
-            if next != NULL_LINK && (patch_doomed || surviving_pages.contains(&next.page)) {
+            // Later visits in this run have the same successor. If the
+            // successor borders another run to its right, it was patched
+            // as that run's predecessor already.
+            if next != NULL_LINK
+                && (repeat
+                    || (next_alive[index] == index + 1
+                        && !doomed.get(index + 2).copied().unwrap_or(false)))
+                && (patch_doomed || surviving_pages.contains(&next.page))
+            {
                 self.ensure(pager, next.page)?;
                 let (_, next_next) = self.read_links(next)?;
-                self.patch(pager, next, prev, next_next)?;
+                let left = if repeat { prev } else { before_run(index) };
+                self.patch(pager, next, left, next_next)?;
             }
             if patch_doomed || surviving_pages.contains(&links[index].page) {
                 self.delete_cell(pager, links[index])?;
@@ -1784,6 +1812,28 @@ fn per_row_unlink() -> bool {
 #[cfg(test)]
 thread_local! {
     static FORCE_DOOMED_PATCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPEAT_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct RepeatLinks(bool);
+
+#[cfg(test)]
+impl RepeatLinks {
+    pub(crate) fn new() -> Self {
+        Self(REPEAT_LINKS.with(|flag| flag.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for RepeatLinks {
+    fn drop(&mut self) {
+        REPEAT_LINKS.with(|flag| flag.set(self.0));
+    }
 }
 
 #[cfg(test)]
