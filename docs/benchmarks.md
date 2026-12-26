@@ -6804,3 +6804,45 @@ matched. An injected failure after log sync also produced identical WAL
 bytes, recovered rows and database files on two-table partial, alternating
 and full deletes. Parser tests cover truncation, byte mutations, trailing
 data, invalid UTF-8 and malformed Boolean payloads.
+
+## Milestone 108 — Patch surviving neighbors once per batch
+
+Batch deletion processes row positions in descending order. Previously,
+each deletion in a contiguous range patched the same right survivor.
+A survivor between two ranges was also patched from both sides.
+
+At the first visit to a right survivor, the editor scans backward across
+the deleted range to find the final predecessor. A survivor between two
+ranges gets both final links on its first visit as the left neighbor of
+the higher range. Each range is scanned at most once, using the existing
+deletion marks. The first read still validates the record. Writes to
+deleted cells on retained pages are preserved because clearing a slot leaves
+its old payload bytes in the page. Free-page handling and index edits are
+unchanged.
+
+Run `cargo test --release --locked --lib profile_milestone108 -- --ignored --nocapture`
+with RUSTDB_SUSPEND_SYNC unset. A test guard restores M107's repeated
+patches. Each pair alternates which path runs first on fresh copies of
+a 100,000-row database with two indexes. Both paths warm up with COUNT.
+Setup, reopening and verification are outside the timer. Heap editing
+uses six recorded pairs. The durable statement medians and median paired
+savings use 20 separate recorder-off pairs. Times in ms show repeated
+patches → M108. Positive paired savings favor M108.
+
+| Delete | Heap edit | Durable statement | Paired saving | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| half | 3.512 → 1.488 | 44.167 → 42.010 | +2.297 | 17/20 |
+| alternating | 8.000 → 5.151 | 49.910 → 46.695 | +3.114 | 19/20 |
+| all | 1.336 → 1.365 | 57.240 → 56.656 | +0.620 | 13/20 |
+| ten | 0.632 → 0.628 | 22.981 → 22.830 | +0.740 | 13/20 |
+
+Alternating deletion reduced median heap editing by 35.6% and durable
+statement time by 6.4%. Deleting the first 49,999 rows reduced the
+statement median by 4.9%. The ten-row and delete-all controls showed
+little change in heap work, so no speedup is claimed for those cases.
+
+All 104 pairs produced identical database files, expected reopened rows,
+valid checksums and an empty WAL. Recorded frame counts and WAL lengths
+matched. The two-table recovery regression injects failure after WAL sync
+and compares WAL bytes, recovered rows and final database bytes across
+five deletion patterns, including separated runs and a long interior range.
