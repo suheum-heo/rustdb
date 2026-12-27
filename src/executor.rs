@@ -31158,6 +31158,11 @@ mod tests {
         check_batch_recovery(crate::storage::RepeatLinks::new);
     }
 
+    #[test]
+    fn projected_delete_keys_match_owned_wal_and_recovery() {
+        check_batch_recovery(crate::storage::OwnedDeleteRows::new);
+    }
+
     fn check_batch_recovery<G>(reference: fn() -> G) {
         let (_dir, base) = seed_delete_db("release-wal", 1000, 0x3100);
         let mut db = Database::open(&base).unwrap();
@@ -31208,6 +31213,12 @@ mod tests {
     #[ignore = "paired durable single neighbor patch survey"]
     fn profile_milestone108() {
         paired_heap_survey("m108", crate::storage::RepeatLinks::new, |p| p.heap_edit);
+    }
+
+    #[test]
+    #[ignore = "paired durable delete decoding survey"]
+    fn profile_milestone109() {
+        paired_heap_survey("m109", crate::storage::OwnedDeleteRows::new, |p| p.decode);
     }
 
     fn paired_heap_survey<G>(
