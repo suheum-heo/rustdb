@@ -25981,6 +25981,17 @@ mod tests {
 
     fn milestone54_sql(kind: &str, rows: i64) -> String {
         match kind {
+            "two" => "DELETE FROM users WHERE id >= 1 AND id <= 2;".into(),
+            "five" => "DELETE FROM users WHERE id >= 1 AND id <= 5;".into(),
+            "middle-ten" => format!(
+                "DELETE FROM users WHERE id >= {} AND id <= {};",
+                rows / 2 + 1,
+                rows / 2 + 10
+            ),
+            "last-ten" => format!(
+                "DELETE FROM users WHERE id >= {} AND id <= {rows};",
+                rows - 9
+            ),
             "ten-no-bucket" => milestone39_sql("ten", rows),
             "select-range" => "SELECT id, name FROM users WHERE id >= 1 AND id <= 10;".into(),
             "count" => "SELECT COUNT(*) FROM users;".into(),
@@ -26073,13 +26084,18 @@ mod tests {
                     }
                 }
             }
-            "one" | "ten" | "half" | "alternating" | "all" => {
+            "one" | "two" | "five" | "middle-ten" | "last-ten" | "ten" | "half" | "alternating"
+            | "all" => {
                 rows.retain(|row| {
                     let Value::Integer(id) = row[0] else {
                         unreachable!()
                     };
                     let remove = match kind {
                         "one" => id == 1,
+                        "two" => id <= 2,
+                        "five" => id <= 5,
+                        "middle-ten" => id > count / 2 && id <= count / 2 + 10,
+                        "last-ten" => id > count - 10,
                         "ten" => id <= 10,
                         "half" => id < count / 2,
                         "alternating" => id % 2 == 0,
@@ -26344,6 +26360,33 @@ mod tests {
             survey_workloads(rows, 5, &kinds);
             milestone60_reads(rows, 5);
         }
+    }
+
+    const SMALL_DELETES: [&str; 12] = [
+        "one",
+        "one-no-bucket",
+        "two",
+        "two-no-bucket",
+        "five",
+        "five-no-bucket",
+        "ten",
+        "ten-no-bucket",
+        "middle-ten",
+        "middle-ten-no-bucket",
+        "last-ten",
+        "last-ten-no-bucket",
+    ];
+
+    #[test]
+    fn small_delete_ranges_match_model_and_reopen() {
+        survey_workloads(64, 1, &SMALL_DELETES);
+    }
+
+    #[test]
+    #[ignore = "release small-delete location and secondary index survey"]
+    fn profile_milestone110() {
+        assert_ne!(std::env::var("RUSTDB_SUSPEND_SYNC").as_deref(), Ok("1"));
+        survey_workloads(100_000, 5, &SMALL_DELETES);
     }
 
     #[test]

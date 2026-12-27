@@ -6889,3 +6889,106 @@ WAL bytes, recovered rows and database bytes. Focused tests cover NULL,
 integer extremes, wrong types, missing ordinals, truncated inputs,
 invalid UTF-8 in an unindexed field and reuse after failed parsing.
 Page formats, mutation order, WAL and recovery rules are unchanged.
+
+## Milestone 110 — Cumulative survey and small-delete costs
+
+Compare M100 (e48980b) with M109 (c0b8584) on the same Apple M5 using
+Rust 1.100.0. This milestone changes tests and documentation only.
+Run `cargo test --release --locked --lib profile_milestone100 -- --ignored --nocapture`
+and repeat with `profile_milestone110` for the small-delete survey.
+Apply the M110 executor test diff to M100 to enable the new cases.
+Leave RUSTDB_SUSPEND_SYNC unset. The first broad M100 run used the original
+test before applying the extra cases. Production code was unchanged in both
+builds. Broad survey order was M100, M109, M109, M100. Small-delete order
+was M109, M100, M100, M109 between the two broad passes.
+
+Each table cell uses ten recorder-off samples across two processes.
+Each process also runs five instrumented copies for diagnostics. All
+3,960 statements use fresh copies. Queries warm up with the same SQL,
+writes with COUNT. Only statement execution is timed. The harness checks
+independent results, unchanged read files and reopened write state including
+IDs, index postings, checksums and cleared WAL. No-bucket controls drop the
+secondary index before warmup. They keep the ID index. Fsync remains enabled.
+
+### Broad survey
+
+Medians in ms. Positive percentages indicate lower latency at 100k.
+Small differences, especially for microsecond queries and sync-heavy
+writes, are sensitive to machine and filesystem noise.
+
+| Workload | 1k M100 | 1k M109 | 10k M100 | 10k M109 | 100k M100 | 100k M109 | Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| select-index | 0.0107 | 0.0172 | 0.0076 | 0.0080 | 0.0077 | 0.0071 | +7.8% |
+| select-range | 0.0119 | 0.0145 | 0.0092 | 0.0094 | 0.0105 | 0.0108 | -2.6% |
+| select-scan | 0.0257 | 0.0279 | 0.1654 | 0.1653 | 1.7034 | 1.7195 | -0.9% |
+| count | 0.0093 | 0.0098 | 0.0482 | 0.0500 | 0.4380 | 0.4327 | +1.2% |
+| group | 0.0367 | 0.0383 | 0.3083 | 0.3065 | 3.0660 | 2.9413 | +4.1% |
+| join | 0.0460 | 0.0463 | 0.3721 | 0.3784 | 3.8682 | 3.8106 | +1.5% |
+| sort-limit | 0.0090 | 0.0089 | 0.0453 | 0.0433 | 0.5165 | 0.4918 | +4.8% |
+| update-index | 13.3714 | 13.1412 | 13.3618 | 13.3116 | 13.6059 | 14.2366 | -4.6% |
+| update-scan | 14.7063 | 14.9111 | 18.3033 | 18.4756 | 48.0041 | 43.9255 | +8.5% |
+| insert-one | 12.5598 | 12.6026 | 13.8798 | 14.1010 | 14.6579 | 14.9355 | -1.9% |
+| insert-batch | 13.1673 | 12.8483 | 13.6882 | 13.7026 | 14.7669 | 15.4115 | -4.4% |
+| one | 12.6252 | 12.5858 | 14.0476 | 13.8722 | 17.6164 | 17.5088 | +0.6% |
+| ten | 13.2053 | 13.5361 | 14.4935 | 14.3793 | 23.2321 | 24.4477 | -5.2% |
+| ten-no-bucket | 13.8100 | 14.8793 | 14.8939 | 13.9066 | 19.8686 | 21.4767 | -8.1% |
+| half | 13.6836 | 13.1046 | 17.8627 | 15.3455 | 61.2660 | 42.4587 | +30.7% |
+| alternating | 13.4597 | 13.7112 | 18.2375 | 17.2925 | 69.0696 | 48.0304 | +30.5% |
+| all | 13.9883 | 13.2738 | 17.7906 | 17.8733 | 75.1384 | 56.0226 | +25.4% |
+| one-no-bucket | 13.2641 | 14.8165 | 13.8606 | 13.9054 | 17.4005 | 17.4732 | -0.4% |
+| half-no-bucket | 15.8354 | 15.4268 | 17.9904 | 15.9516 | 50.7513 | 37.1738 | +26.8% |
+| alternating-no-bucket | 15.8288 | 15.4136 | 18.0488 | 17.0029 | 63.8755 | 49.8709 | +21.9% |
+| all-no-bucket | 14.3694 | 15.9931 | 18.2070 | 18.0704 | 63.4603 | 55.1158 | +13.1% |
+| text-count | 0.0422 | 0.0408 | 0.1291 | 0.1476 | 1.1280 | 1.0973 | +2.7% |
+| text-sort | 0.0733 | 0.0724 | 0.0707 | 0.0738 | 0.7591 | 0.7723 | -1.7% |
+| text-group | 0.1368 | 0.1370 | 0.9311 | 0.9445 | 10.1911 | 10.4208 | -2.3% |
+| distinct-bucket | 0.0411 | 0.0409 | 0.3047 | 0.3148 | 3.0907 | 3.0916 | 0.0% |
+| join-count | 0.0416 | 0.0418 | 0.3185 | 0.3176 | 3.1615 | 3.1766 | -0.5% |
+| join-group | 0.0675 | 0.0676 | 0.5374 | 0.5542 | 5.3420 | 5.4613 | -2.2% |
+| null-count | 0.0102 | 0.0101 | 0.0564 | 0.0559 | 0.5814 | 0.6004 | -3.3% |
+| group-having | 0.0385 | 0.0371 | 0.3105 | 0.3013 | 3.0389 | 2.9514 | +2.9% |
+
+The three large two-index deletes improved in both passes at 100k rows.
+Observed median reductions were 30.7% for half, 30.5% for alternating
+and 25.4% for all. Sync times varied across runs. For example, delete-all
+WAL sync medians were 9.79 and 6.20 ms. The entire difference cannot be
+attributed to code. Recorded apply time also fell from 38.77 to 27.52 ms
+for all, 31.81 to 16.11 ms for half and 36.25 to 22.47 ms for alternating.
+Nested timers are diagnostic only. Scanned UPDATE remains expensive
+at 43.93 ms, including a separately recorded 32.48 ms apply phase.
+Text grouping remains the slowest read at 10.42 ms.
+
+### Small deletes on 100,000 rows
+
+The first four sizes start at ID 1. Middle uses IDs 50,001–50,010 and
+last uses 99,991–100,000. Index time is the M109 recorded median in ms.
+Bulk spans, WAL frame counts and lengths matched across both versions.
+
+| Delete | M100 ms | M109 ms | Index ms | Bulk spans | Frames | WAL bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| one | 17.608 | 17.998 | 0.013 | 0 | 9 | 36996 |
+| one-no-bucket | 17.440 | 17.424 | 0.015 | 0 | 9 | 36996 |
+| two | 21.802 | 21.389 | 1.576 | 1 | 26 | 106696 |
+| two-no-bucket | 21.565 | 20.960 | 2.299 | 1 | 20 | 82096 |
+| five | 24.569 | 23.289 | 3.554 | 2 | 499 | 2045996 |
+| five-no-bucket | 21.891 | 20.467 | 2.277 | 1 | 20 | 82096 |
+| ten | 24.241 | 24.149 | 3.597 | 2 | 499 | 2045996 |
+| ten-no-bucket | 21.448 | 21.417 | 2.314 | 1 | 20 | 82096 |
+| middle-ten | 24.836 | 24.174 | 3.586 | 2 | 500 | 2050096 |
+| middle-ten-no-bucket | 21.966 | 21.458 | 2.271 | 1 | 20 | 82096 |
+| last-ten | 19.068 | 18.649 | 0.040 | 0 | 8 | 32896 |
+| last-ten-no-bucket | 18.912 | 18.392 | 0.015 | 0 | 4 | 16496 |
+
+The first ten took 5.2% longer in the broad survey but 0.4% less time
+in the dedicated survey. The data do not establish a repeatable regression.
+The first and middle ranges triggered two span rebuilds. The last ten
+triggered none. With the bucket index the first five already wrote the
+same 499 frames as the first ten. Removing that index before timing
+reduced the first ten to 20 frames. This describes this fixture and its
+initial tree occupancy. It does not predict successive deletes.
+
+Next, profile repeated short deletes across different positions on one
+connection. Track span frequency, latency, page reuse and cumulative WAL
+bytes. M55's local rebuild experiment slowed repeated deletes despite
+improving the first operation. Keep that experiment reverted and require
+sustained measurements before choosing any production change.
