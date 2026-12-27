@@ -6846,3 +6846,46 @@ valid checksums and an empty WAL. Recorded frame counts and WAL lengths
 matched. The two-table recovery regression injects failure after WAL sync
 and compares WAL bytes, recovered rows and final database bytes across
 five deletion patterns, including separated runs and a long interior range.
+
+## Milestone 109 — Decode bulk-delete index keys without owned rows
+
+Batch deletion previously copied the cell and decoded an owned row for
+every deleted record. The editor now reads the page cell directly. A
+single buffer reused across the batch holds one integer, NULL or other
+marker per field. This avoids copying strings and supports repeated or
+out-of-order index ordinals. Tables without indexes use the validation-only
+link reader. The full parser still checks every field, including UTF-8 and
+Boolean encoding, before any ordinal checks in catalog order. Index errors
+and the mapping of malformed records to corrupt pages are unchanged.
+
+Run `cargo test --release --locked --lib profile_milestone109 -- --ignored --nocapture`
+with RUSTDB_SUSPEND_SYNC unset. The test guard restores the copied-cell,
+owned-row approach in the same binary. Both paths use the shared parser.
+Each pair alternates the starting version on fresh copies of 100,000 rows
+with two indexes and a COUNT warmup. Setup and verification are outside the
+timer. Decode includes batch setup and posting collection. Six recorded
+pairs measure this phase. Twenty separate recorder-off pairs measure durable
+statement medians and median paired savings. Times in ms show owned →
+projected. Positive savings favor projection.
+
+| Delete | Decode | Durable statement | Paired saving | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| half | 4.890 → 2.331 | 43.259 → 42.160 | +1.877 | 14/20 |
+| alternating | 5.232 → 2.694 | 50.790 → 47.653 | +3.228 | 20/20 |
+| all | 9.738 → 4.550 | 58.347 → 52.528 | +5.635 | 20/20 |
+| ten | 0.065 → 0.066 | 23.814 → 24.429 | -0.441 | 7/20 |
+
+These results use the isolated run. A preliminary run overlapped with
+local tests and was excluded from latency estimates. In isolation the
+delete-all decode phase fell 53.3% and durable time fell 10.0%.
+Alternating deletes improved 6.2% end to end. Both won 20/20 pairs.
+Half improved in 14 pairs. Ten-row deletion was slower in 13 pairs
+with essentially flat decoding time. No small-delete gain is claimed.
+
+All 104 isolated pairs produced identical final database files, expected
+reopened rows, valid checksums and an empty WAL. Recorded WAL lengths
+and frame counts matched. Five post-log-sync failure cases also matched
+WAL bytes, recovered rows and database bytes. Focused tests cover NULL,
+integer extremes, wrong types, missing ordinals, truncated inputs,
+invalid UTF-8 in an unindexed field and reuse after failed parsing.
+Page formats, mutation order, WAL and recovery rules are unchanged.

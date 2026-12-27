@@ -752,10 +752,28 @@ impl Editor {
             .map(|(position, index)| (position, index.column_ordinal))
             .collect();
         let mut postings = vec![Vec::new(); ordinals.len()];
+        let mut fields = Vec::new();
         for &index in positions {
-            let values = self.row_values(pager, links[index])?;
+            #[cfg(test)]
+            if OWNED_DELETE_ROWS.with(|flag| flag.get()) {
+                let values = self.row_values(pager, links[index])?;
+                for (slot, (_, ordinal)) in ordinals.iter().enumerate() {
+                    if let Some(key) = integer_at(&values, *ordinal)? {
+                        postings[slot].push((key, row_ids[index]));
+                    }
+                }
+                continue;
+            }
+            let link = links[index];
+            self.ensure(pager, link.page)?;
+            let cell = page::cell(&self.pages[&link.page], link.slot)?;
+            if ordinals.is_empty() {
+                record::decode_links(cell).map_err(|_| page::corrupt(link.page))?;
+                continue;
+            }
+            record::decode_index_fields(cell, &mut fields).map_err(|_| page::corrupt(link.page))?;
             for (slot, (_, ordinal)) in ordinals.iter().enumerate() {
-                if let Some(key) = integer_at(&values, *ordinal)? {
+                if let Some(key) = index_field_at(&fields, *ordinal)? {
                     postings[slot].push((key, row_ids[index]));
                 }
             }
@@ -1740,6 +1758,19 @@ impl Nodes for EditNodes<'_> {
     }
 }
 
+fn index_field_at(fields: &[record::IndexField], ordinal: u16) -> Result<Option<i64>, DbError> {
+    match fields.get(usize::from(ordinal)) {
+        Some(record::IndexField::Null) => Ok(None),
+        Some(record::IndexField::Integer(key)) => Ok(Some(*key)),
+        Some(record::IndexField::Other) => Err(DbError::Internal(
+            "indexed value is not an integer".to_string(),
+        )),
+        None => Err(DbError::Internal(
+            "indexed column is missing from the row".to_string(),
+        )),
+    }
+}
+
 fn integer_at(values: &[Value], ordinal: u16) -> Result<Option<i64>, DbError> {
     let Some(value) = values.get(usize::from(ordinal)) else {
         return Err(DbError::Internal(
@@ -1812,6 +1843,28 @@ fn per_row_unlink() -> bool {
 #[cfg(test)]
 thread_local! {
     static FORCE_DOOMED_PATCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static OWNED_DELETE_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct OwnedDeleteRows(bool);
+
+#[cfg(test)]
+impl OwnedDeleteRows {
+    pub(crate) fn new() -> Self {
+        Self(OWNED_DELETE_ROWS.with(|flag| flag.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for OwnedDeleteRows {
+    fn drop(&mut self) {
+        OWNED_DELETE_ROWS.with(|flag| flag.set(self.0));
+    }
 }
 
 #[cfg(test)]
@@ -2194,6 +2247,26 @@ mod row_position_tests {
             RowPositions::new(&[7, 1, 3], "users").unwrap(),
             RowPositions::Mapped(_)
         ));
+    }
+
+    #[test]
+    fn projected_index_keys_match_owned_values_and_errors() {
+        let row = [
+            Value::Null,
+            Value::Text("unindexed".into()),
+            Value::Integer(i64::MIN),
+            Value::Boolean(true),
+            Value::Integer(i64::MAX),
+        ];
+        let bytes = record::encode_record_parts(1, NULL_LINK, NULL_LINK, &row).unwrap();
+        let mut fields = Vec::new();
+        record::decode_index_fields(&bytes, &mut fields).unwrap();
+        for ordinal in [4, 2, 0, 1, 3, 5, u16::MAX] {
+            assert_eq!(
+                index_field_at(&fields, ordinal).map_err(|e| e.to_string()),
+                integer_at(&row, ordinal).map_err(|e| e.to_string())
+            );
+        }
     }
 
     #[test]

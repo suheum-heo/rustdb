@@ -94,17 +94,51 @@ fn encode_record_owned_reference(record: &StoredRecord) -> Result<Vec<u8>, DbErr
 }
 
 pub(crate) fn decode_record(bytes: &[u8]) -> Result<StoredRecord, DbError> {
-    parse_record::<true>(bytes)
+    parse_record::<true>(bytes, |_| {})
 }
 
 /// Check the complete record before patching either neighbor link. The
 /// caller only needs the links, so avoid allocating owned cell values.
 pub(crate) fn decode_links(bytes: &[u8]) -> Result<(Link, Link), DbError> {
-    let row = parse_record::<false>(bytes)?;
+    let row = parse_record::<false>(bytes, |_| {})?;
     Ok((row.prev, row.next))
 }
 
-fn parse_record<const KEEP: bool>(bytes: &[u8]) -> Result<StoredRecord, DbError> {
+enum Field<'a> {
+    Null,
+    Integer(i64),
+    Text(&'a str),
+    Boolean(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IndexField {
+    Null,
+    Integer(i64),
+    Other,
+}
+
+/// Validate every field, retaining only the information needed for integer
+/// indexes. The caller checks ordinals in catalog order after parsing succeeds.
+pub(super) fn decode_index_fields(
+    bytes: &[u8],
+    fields: &mut Vec<IndexField>,
+) -> Result<(), DbError> {
+    fields.clear();
+    parse_record::<false>(bytes, |field| {
+        fields.push(match field {
+            Field::Null => IndexField::Null,
+            Field::Integer(key) => IndexField::Integer(*key),
+            _ => IndexField::Other,
+        })
+    })?;
+    Ok(())
+}
+
+fn parse_record<const KEEP: bool>(
+    bytes: &[u8],
+    mut visit: impl FnMut(&Field<'_>),
+) -> Result<StoredRecord, DbError> {
     if bytes.len() < RECORD_PREFIX {
         return Err(corrupt_file());
     }
@@ -120,10 +154,16 @@ fn parse_record<const KEEP: bool>(bytes: &[u8]) -> Result<StoredRecord, DbError>
     }
     let mut values = Vec::with_capacity(if KEEP { count } else { 0 });
     for _ in 0..count {
-        let (value, next_cursor) = decode_value::<KEEP>(bytes, cursor)?;
+        let (value, next_cursor) = decode_value(bytes, cursor)?;
         cursor = next_cursor;
-        if let Some(value) = value {
-            values.push(value);
+        visit(&value);
+        if KEEP {
+            values.push(match value {
+                Field::Null => Value::Null,
+                Field::Integer(key) => Value::Integer(key),
+                Field::Text(text) => Value::Text(text.to_owned()),
+                Field::Boolean(b) => Value::Boolean(b),
+            });
         }
     }
     if cursor != bytes.len() {
@@ -270,18 +310,15 @@ fn encode_value(bytes: &mut Vec<u8>, value: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
-fn decode_value<const KEEP: bool>(
-    bytes: &[u8],
-    cursor: usize,
-) -> Result<(Option<Value>, usize), DbError> {
+fn decode_value(bytes: &[u8], cursor: usize) -> Result<(Field<'_>, usize), DbError> {
     let tag = *bytes.get(cursor).ok_or_else(corrupt_file)?;
     let mut cursor = cursor + 1;
     let value = match tag {
-        TAG_NULL => KEEP.then_some(Value::Null),
+        TAG_NULL => Field::Null,
         TAG_INTEGER => {
             let array = copy_array::<8>(bytes, cursor)?;
             cursor += 8;
-            KEEP.then_some(Value::Integer(i64::from_le_bytes(array)))
+            Field::Integer(i64::from_le_bytes(array))
         }
         TAG_TEXT => {
             let len = u32::from_le_bytes(copy_array(bytes, cursor)?) as usize;
@@ -290,14 +327,14 @@ fn decode_value<const KEEP: bool>(
             let text = bytes.get(cursor..end).ok_or_else(corrupt_file)?;
             cursor = end;
             let text = std::str::from_utf8(text).map_err(|_| corrupt_file())?;
-            KEEP.then(|| Value::Text(text.to_string()))
+            Field::Text(text)
         }
         TAG_BOOLEAN => {
             let byte = *bytes.get(cursor).ok_or_else(corrupt_file)?;
             cursor += 1;
             match byte {
-                0 => KEEP.then_some(Value::Boolean(false)),
-                1 => KEEP.then_some(Value::Boolean(true)),
+                0 => Field::Boolean(false),
+                1 => Field::Boolean(true),
                 _ => return Err(corrupt_file()),
             }
         }
@@ -571,6 +608,44 @@ mod tests {
         assert_eq!(decoded.prev, NULL_LINK);
         assert_eq!(decoded.next, Link { page: 4, slot: 7 });
         assert_eq!(decoded.values, values);
+    }
+
+    #[test]
+    fn index_fields_validate_unindexed_data_and_reuse_storage() {
+        let mut fields = Vec::new();
+        let mut bytes = encode_record_parts(
+            9,
+            NULL_LINK,
+            NULL_LINK,
+            &[
+                Value::Integer(i64::MIN),
+                Value::Text("猫".into()),
+                Value::Null,
+                Value::Integer(i64::MAX),
+                Value::Boolean(true),
+            ],
+        )
+        .unwrap();
+        decode_index_fields(&bytes, &mut fields).unwrap();
+        assert_eq!(
+            fields,
+            [
+                IndexField::Integer(i64::MIN),
+                IndexField::Other,
+                IndexField::Null,
+                IndexField::Integer(i64::MAX),
+                IndexField::Other
+            ]
+        );
+        for end in 0..bytes.len() {
+            assert!(decode_index_fields(&bytes[..end], &mut fields).is_err());
+        }
+        let text = RECORD_PREFIX + 9 + 5;
+        bytes[text] = 255;
+        assert!(decode_index_fields(&bytes, &mut fields).is_err());
+        let short = encode_record_parts(10, NULL_LINK, NULL_LINK, &[Value::Null]).unwrap();
+        decode_index_fields(&short, &mut fields).unwrap();
+        assert_eq!(fields, [IndexField::Null]);
     }
 
     #[test]
